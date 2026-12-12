@@ -1,43 +1,33 @@
-import "./globals.css";
 import type { Metadata } from "next";
+import { Inter, JetBrains_Mono } from "next/font/google";
+import { NavHeader } from "@/components/NavHeader";
+import { getServerNavMe } from "@/lib/server-auth";
+import "./globals.css";
+
+const inter = Inter({
+  subsets: ["latin"],
+  variable: "--font-sans",
+  display: "swap",
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  variable: "--font-mono",
+  display: "swap",
+});
 
 export const metadata: Metadata = {
-  title: "AIWork",
-  description: "Task-centric workspace for AI coding agent activity",
+  title: "AIWork — Your AI coding agents, remembered",
+  description:
+    "Capture every prompt, decision, file edit, and checkpoint across Claude Code, Codex, and Cursor.",
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  const initialMe = await getServerNavMe();
   return (
-    <html lang="en">
-      <head>
-        <link
-          href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@500;700&family=Source+Sans+3:wght@400;600&display=swap"
-          rel="stylesheet"
-        />
-      </head>
-      <body className="min-h-screen bg-paper text-ink font-body antialiased">
-        <header className="border-b border-mist bg-white/70 backdrop-blur">
-          <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
-            <a href="/" className="font-display text-xl font-bold tracking-tight text-ink">
-              AIWork
-            </a>
-            <nav className="flex gap-4 text-sm font-semibold text-ink/70">
-              <a href="/login" className="hover:text-accent">
-                Login
-              </a>
-              <a href="/dashboard" className="hover:text-accent">
-                Dashboard
-              </a>
-              <a href="/privacy" className="hover:text-accent">
-                Privacy
-              </a>
-              <a href="/billing" className="hover:text-accent">
-                Billing
-              </a>
-            </nav>
-          </div>
-        </header>
-        <main>{children}</main>
+    <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable}`}>
+      <body>
+        <NavHeader initialMe={initialMe}>{children}</NavHeader>
       </body>
     </html>
   );

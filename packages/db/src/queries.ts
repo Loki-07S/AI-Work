@@ -1,8 +1,10 @@
 import { and, desc, eq, like, sql } from "drizzle-orm";
 import type { AgentKind, NormalizedEvent } from "@aiwork/core";
 import { newId, nowMs } from "@aiwork/core";
+import { redactDeep, redactText, REDACTION_VERSION } from "@aiwork/redact";
 import type { SqliteDb } from "./sqlite.js";
 import { agentRuns, checkpoints, events, projectMeta, projects, tasks } from "./schema.js";
+import { reconcileContinueRequests, touchActivePin } from "./continue.js";
 
 export function getMeta(client: SqliteDb, key: string): string | null {
   const row = client.db.select().from(projectMeta).where(eq(projectMeta.key, key)).get();
@@ -21,30 +23,39 @@ export function setMeta(client: SqliteDb, key: string, value: string): void {
 export function ensureProject(
   client: SqliteDb,
   projectRoot: string,
-  name?: string
-): { id: string; name: string; rootPath: string } {
+  name?: string,
+  gitRemote?: string | null
+): { id: string; name: string; rootPath: string; gitRemote: string | null } {
   const existingId = getMeta(client, "project_id");
   if (existingId) {
     const row = client.db.select().from(projects).where(eq(projects.id, existingId)).get();
     if (row) {
-      return { id: row.id, name: row.name, rootPath: row.rootPath };
+      let nextRemote = row.gitRemote ?? null;
+      if (gitRemote && gitRemote !== nextRemote) {
+        nextRemote = gitRemote;
+        client.sqlite
+          .prepare(`UPDATE projects SET git_remote = ?, updated_at = ? WHERE id = ?`)
+          .run(gitRemote, nowMs(), row.id);
+      }
+      return { id: row.id, name: row.name, rootPath: row.rootPath, gitRemote: nextRemote };
     }
   }
 
   const id = newId();
   const ts = nowMs();
   const projectName = name ?? pathBasename(projectRoot);
+  const remoteVal = gitRemote ?? null;
   client.db.insert(projects).values({
     id,
     orgId: null,
     name: projectName,
     rootPath: projectRoot,
-    gitRemote: null,
+    gitRemote: remoteVal,
     createdAt: ts,
     updatedAt: ts,
   }).run();
   setMeta(client, "project_id", id);
-  return { id, name: projectName, rootPath: projectRoot };
+  return { id, name: projectName, rootPath: projectRoot, gitRemote: remoteVal };
 }
 
 function pathBasename(p: string): string {
@@ -53,7 +64,20 @@ function pathBasename(p: string): string {
 }
 
 export function getActiveTaskId(client: SqliteDb): string | null {
-  return getMeta(client, "active_task_id");
+  const active = getMeta(client, "active_task_id");
+  if (!active) return null;
+  const expRaw = getMeta(client, "active_task_pin_expires_at");
+  if (expRaw) {
+    const exp = Number(expRaw);
+    if (Number.isFinite(exp) && nowMs() > exp) {
+      setActiveTaskId(client, null);
+      client.sqlite
+        .prepare(`DELETE FROM project_meta WHERE key IN ('pinned_remote_task_id', 'active_task_pin_expires_at')`)
+        .run();
+      return null;
+    }
+  }
+  return active;
 }
 
 export function setActiveTaskId(client: SqliteDb, taskId: string | null): void {
@@ -64,20 +88,29 @@ export function setActiveTaskId(client: SqliteDb, taskId: string | null): void {
   setMeta(client, "active_task_id", taskId);
 }
 
+export function formatPlaceholderTitle(rawPrompt: string): string {
+  const redacted = redactText(rawPrompt).text.replace(/\s+/g, " ").trim();
+  if (!redacted) return "";
+  return redacted.length <= 60 ? redacted : `${redacted.slice(0, 59)}…`;
+}
+
 export function createTask(
   client: SqliteDb,
   projectId: string,
   title: string,
-  source: "manual" | "auto" = "manual"
+  source: "manual" | "auto" = "manual",
+  titleSource?: "prompt" | "ai" | "manual"
 ): string {
   const id = newId();
   const ts = nowMs();
+  const resolvedTitleSource = titleSource ?? (source === "manual" ? "manual" : "prompt");
   client.db
     .insert(tasks)
     .values({
       id,
       projectId,
       title,
+      titleSource: resolvedTitleSource,
       status: "open",
       source,
       createdAt: ts,
@@ -88,6 +121,47 @@ export function createTask(
     .prepare(`INSERT INTO tasks_fts(task_id, title) VALUES(?, ?)`)
     .run(id, title);
   return id;
+}
+
+export function renameTask(
+  client: SqliteDb,
+  taskId: string,
+  newTitle: string
+): { id: string; title: string; titleSource: "manual" } {
+  const cleaned = redactText(newTitle).text.replace(/\s+/g, " ").trim();
+  if (!cleaned) {
+    throw new Error("Task title cannot be empty");
+  }
+  const ts = nowMs();
+  const res = client.sqlite
+    .prepare(`UPDATE tasks SET title = ?, title_source = 'manual', updated_at = ? WHERE id = ?`)
+    .run(cleaned, ts, taskId);
+  if (res.changes === 0) {
+    throw new Error(`Task not found: ${taskId}`);
+  }
+  client.sqlite.prepare(`DELETE FROM tasks_fts WHERE task_id = ?`).run(taskId);
+  client.sqlite.prepare(`INSERT INTO tasks_fts(task_id, title) VALUES(?, ?)`).run(taskId, cleaned);
+  return { id: taskId, title: cleaned, titleSource: "manual" };
+}
+
+export function updateTaskTitleFromAi(
+  client: SqliteDb,
+  taskId: string,
+  aiTitle: string
+): boolean {
+  const row = client.sqlite
+    .prepare(`SELECT title_source as titleSource FROM tasks WHERE id = ?`)
+    .get(taskId) as { titleSource: string } | undefined;
+  if (!row || row.titleSource !== "prompt") {
+    return false;
+  }
+  const ts = nowMs();
+  client.sqlite
+    .prepare(`UPDATE tasks SET title = ?, title_source = 'ai', updated_at = ? WHERE id = ? AND title_source = 'prompt'`)
+    .run(aiTitle, ts, taskId);
+  client.sqlite.prepare(`DELETE FROM tasks_fts WHERE task_id = ?`).run(taskId);
+  client.sqlite.prepare(`INSERT INTO tasks_fts(task_id, title) VALUES(?, ?)`).run(taskId, aiTitle);
+  return true;
 }
 
 export function listTasks(client: SqliteDb, projectId: string) {
@@ -109,6 +183,7 @@ export function getOrCreateRunForSession(
     titleHint?: string;
   }
 ): { runId: string; taskId: string; created: boolean } {
+  // 1. Check existing run for this conversation first
   const existing = client.db
     .select()
     .from(agentRuns)
@@ -132,18 +207,26 @@ export function getOrCreateRunForSession(
     return { runId: existing.id, taskId: existing.taskId, created: false };
   }
 
+  // 2. Check for a manual pin (active_task_id)
   let taskId = getActiveTaskId(client);
   if (taskId) {
     const t = client.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!t) taskId = null;
+    if (!t) {
+      taskId = null;
+    } else if (t.isRemote === 1 && getMeta(client, "pinned_remote_task_id") !== taskId) {
+      // Never route new chats to a remote task unless explicitly pinned via `task continue`
+      taskId = null;
+    } else {
+      touchActivePin(client);
+    }
   }
 
+  // 3. Create an inferred ("auto") task; auto tasks never set active_task_id
   if (!taskId) {
     const title =
       args.titleHint?.slice(0, 80) ||
       `${args.agent} session ${args.externalSessionId.slice(0, 8)}`;
     taskId = createTask(client, args.projectId, title, "auto");
-    setActiveTaskId(client, taskId);
   }
 
   const runId = newId();
@@ -195,11 +278,11 @@ export function insertNormalizedEvents(
     INSERT INTO events (
       id, project_id, task_id, agent_run_id, type, ts, agent,
       generation_id, parent_event_id, dedupe_key, summary,
-      payload_json, raw_payload, is_derived, updated_at
+      payload_json, raw_payload, is_derived, redactions, redaction_version, updated_at
     ) VALUES (
       @id, @projectId, @taskId, @agentRunId, @type, @ts, @agent,
       @generationId, @parentEventId, @dedupeKey, @summary,
-      @payloadJson, @rawPayload, @isDerived, @updatedAt
+      @payloadJson, @rawPayload, @isDerived, @redactions, @redactionVersion, @updatedAt
     )
   `);
 
@@ -212,7 +295,7 @@ export function insertNormalizedEvents(
     for (const ev of items) {
       const titleHint =
         ev.type === "USER_PROMPT" && typeof ev.payload.text === "string"
-          ? String(ev.payload.text)
+          ? formatPlaceholderTitle(String(ev.payload.text))
           : undefined;
       const { runId, taskId } = getOrCreateRunForSession(client, {
         projectId,
@@ -256,6 +339,8 @@ export function insertNormalizedEvents(
           payloadJson: JSON.stringify(ev.payload),
           rawPayload: ev.rawPayload != null ? JSON.stringify(ev.rawPayload) : null,
           isDerived: ev.isDerived ? 1 : 0,
+          redactions: ev.redactions ?? 0,
+          redactionVersion: ev.redactionVersion ?? REDACTION_VERSION,
           updatedAt: nowMs(),
         });
         const search = extractSearchText(ev);
@@ -278,6 +363,9 @@ export function insertNormalizedEvents(
   });
 
   tx(normalized);
+  if (inserted > 0) {
+    reconcileContinueRequests(client, projectId);
+  }
   return { inserted, skipped };
 }
 
@@ -380,21 +468,42 @@ export function createCheckpoint(
     gitBranch?: string | null;
     dirty: boolean;
     label?: string | null;
+    kind?: string | null;
+    snapshotRef?: string | null;
+    treeHash?: string | null;
+    runId?: string | null;
+    eventSeq?: number | null;
+    trigger?: string | null;
+    statsJson?: string | null;
+    skippedJson?: string | null;
   }
 ): string {
   const id = newId();
   const ts = nowMs();
+  const eventCountRow = client.sqlite
+    .prepare(`SELECT COUNT(*) AS cnt FROM events WHERE task_id = ?`)
+    .get(args.taskId) as { cnt: number } | undefined;
+  const eventSeq = args.eventSeq ?? eventCountRow?.cnt ?? 0;
+
   client.db
     .insert(checkpoints)
     .values({
       id,
       projectId: args.projectId,
       taskId: args.taskId,
-      agentRunId: args.agentRunId ?? null,
+      agentRunId: args.agentRunId ?? args.runId ?? null,
       gitCommit: args.gitCommit,
       gitBranch: args.gitBranch ?? null,
       dirty: args.dirty ? 1 : 0,
       label: args.label ?? null,
+      kind: args.kind ?? "commit",
+      snapshotRef: args.snapshotRef ?? null,
+      treeHash: args.treeHash ?? null,
+      runId: args.runId ?? args.agentRunId ?? null,
+      eventSeq,
+      trigger: args.trigger ?? args.kind ?? "commit",
+      statsJson: args.statsJson ?? null,
+      skippedJson: args.skippedJson ?? null,
       createdAt: ts,
       updatedAt: ts,
     })
@@ -402,17 +511,162 @@ export function createCheckpoint(
   return id;
 }
 
-export function listCheckpoints(client: SqliteDb, taskId: string) {
-  return client.db
+export function listCheckpoints(
+  client: SqliteDb,
+  taskId: string,
+  opts: { includeTurn?: boolean } = {}
+) {
+  const rows = client.db
     .select()
     .from(checkpoints)
     .where(eq(checkpoints.taskId, taskId))
     .orderBy(desc(checkpoints.createdAt))
     .all();
+  if (opts.includeTurn) return rows;
+  return rows.filter((r) => r.kind !== "turn_start" && r.kind !== "turn_end");
+}
+
+export function listAllCheckpointsForProject(client: SqliteDb, projectId: string) {
+  return client.db
+    .select()
+    .from(checkpoints)
+    .where(eq(checkpoints.projectId, projectId))
+    .orderBy(desc(checkpoints.createdAt))
+    .all();
+}
+
+export function getLatestPreRestoreCheckpoint(
+  client: SqliteDb,
+  projectId: string,
+  taskId?: string
+) {
+  const sqlStr = taskId
+    ? `SELECT * FROM checkpoints WHERE project_id = ? AND task_id = ? AND kind = 'pre_restore' ORDER BY created_at DESC LIMIT 1`
+    : `SELECT * FROM checkpoints WHERE project_id = ? AND kind = 'pre_restore' ORDER BY created_at DESC LIMIT 1`;
+  const row = (taskId
+    ? client.sqlite.prepare(sqlStr).get(projectId, taskId)
+    : client.sqlite.prepare(sqlStr).get(projectId)) as Record<string, unknown> | undefined;
+  if (!row) return undefined;
+  return getCheckpoint(client, String(row.id));
+}
+
+export function getTaskTouchedPaths(client: SqliteDb, taskId: string): string[] {
+  const paths = new Set<string>();
+  const evRows = client.sqlite
+    .prepare(`SELECT payload_json FROM events WHERE task_id = ? AND type = 'FILE_EDIT'`)
+    .all(taskId) as Array<{ payload_json: string }>;
+  for (const r of evRows) {
+    try {
+      const p = JSON.parse(r.payload_json) as { path?: string; file?: string };
+      const fp = p.path ?? p.file;
+      if (fp) paths.add(String(fp).replace(/\\/g, "/"));
+    } catch {
+      /* ignore */
+    }
+  }
+  const cpRows = client.sqlite
+    .prepare(`SELECT stats_json FROM checkpoints WHERE task_id = ? AND stats_json IS NOT NULL`)
+    .all(taskId) as Array<{ stats_json: string }>;
+  for (const r of cpRows) {
+    try {
+      const s = JSON.parse(r.stats_json) as {
+        added?: string[];
+        modified?: string[];
+        deleted?: string[];
+      };
+      for (const p of [...(s.added ?? []), ...(s.modified ?? []), ...(s.deleted ?? [])]) {
+        if (p) paths.add(String(p).replace(/\\/g, "/"));
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return [...paths];
+}
+
+export function emitCheckpointEvent(
+  client: SqliteDb,
+  args: {
+    projectId: string;
+    taskId: string;
+    agentRunId?: string | null;
+    type: "CHECKPOINT" | "CHECKPOINT_RESTORED";
+    summary: string;
+    payload: Record<string, unknown>;
+  }
+): string {
+  const id = newId();
+  const ts = nowMs();
+  let runId = args.agentRunId ?? null;
+  if (!runId) {
+    const r = client.sqlite
+      .prepare(`SELECT id FROM agent_runs WHERE task_id = ? ORDER BY started_at DESC LIMIT 1`)
+      .get(args.taskId) as { id: string } | undefined;
+    if (r) {
+      runId = r.id;
+    } else {
+      runId = newId();
+      client.sqlite
+        .prepare(
+          `INSERT INTO agent_runs (id, task_id, project_id, agent, external_session_id, status, started_at, ended_at, updated_at)
+           VALUES (?, ?, ?, 'cursor', ?, 'completed', ?, ?, ?)`
+        )
+        .run(runId, args.taskId, args.projectId, `manual-${runId}`, ts, ts, ts);
+    }
+  }
+  client.sqlite
+    .prepare(
+      `INSERT INTO events (id, project_id, task_id, agent_run_id, type, ts, agent, summary, payload_json, is_derived, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'cursor', ?, ?, 1, ?)`
+    )
+    .run(
+      id,
+      args.projectId,
+      args.taskId,
+      runId,
+      args.type,
+      ts,
+      args.summary,
+      JSON.stringify(args.payload),
+      ts
+    );
+  return id;
 }
 
 export function getCheckpoint(client: SqliteDb, id: string) {
-  return client.db.select().from(checkpoints).where(eq(checkpoints.id, id)).get();
+  const exact = client.db.select().from(checkpoints).where(eq(checkpoints.id, id)).get();
+  if (exact) return exact;
+  if (!id || id.length < 4) return undefined;
+  const rows = client.sqlite
+    .prepare(
+      `SELECT id, project_id as projectId, task_id as taskId, agent_run_id as agentRunId,
+              git_commit as gitCommit, git_branch as gitBranch, dirty, label,
+              kind, snapshot_ref as snapshotRef, tree_hash as treeHash, run_id as runId,
+              event_seq as eventSeq, trigger, stats_json as statsJson, skipped_json as skippedJson,
+              created_at as createdAt, updated_at as updatedAt
+       FROM checkpoints WHERE id LIKE ? LIMIT 2`
+    )
+    .all(`${id}%`) as Array<{
+      id: string;
+      projectId: string;
+      taskId: string;
+      agentRunId: string | null;
+      gitCommit: string;
+      gitBranch: string | null;
+      dirty: number;
+      label: string | null;
+      kind: string;
+      snapshotRef: string | null;
+      treeHash: string | null;
+      runId: string | null;
+      eventSeq: number | null;
+      trigger: string | null;
+      statsJson: string | null;
+      skippedJson: string | null;
+      createdAt: number;
+      updatedAt: number;
+    }>;
+  return rows.length === 1 ? rows[0] : undefined;
 }
 
 export function insertDecisionEvent(
@@ -469,4 +723,454 @@ export function countEvents(client: SqliteDb, projectId: string): number {
     .prepare(`SELECT COUNT(*) as c FROM events WHERE project_id = ?`)
     .get(projectId) as { c: number };
   return row.c;
+}
+
+export type MergeTasksResult = {
+  sourceTaskId: string;
+  targetTaskId: string;
+  movedRuns: number;
+  movedEvents: number;
+  movedCheckpoints: number;
+  mergeEventId: string;
+};
+
+/**
+ * Merge a source task into a target task: moves all agent runs, events,
+ * FTS index rows, and checkpoints to targetTaskId, marks source as merged,
+ * and records a TASK_MERGED audit event on targetTaskId.
+ */
+export function mergeTasks(
+  client: SqliteDb,
+  sourceTaskId: string,
+  targetTaskId: string
+): MergeTasksResult {
+  if (sourceTaskId === targetTaskId) {
+    throw new Error("Cannot merge a task into itself");
+  }
+
+  const source = client.db.select().from(tasks).where(eq(tasks.id, sourceTaskId)).get();
+  if (!source) {
+    throw new Error(`Source task not found: ${sourceTaskId}`);
+  }
+  const target = client.db.select().from(tasks).where(eq(tasks.id, targetTaskId)).get();
+  if (!target) {
+    throw new Error(`Target task not found: ${targetTaskId}`);
+  }
+  if (source.projectId !== target.projectId) {
+    throw new Error("Cannot merge tasks across different projects");
+  }
+
+  const tx = client.sqlite.transaction((): MergeTasksResult => {
+    const ts = nowMs();
+
+    const movedRuns = client.sqlite
+      .prepare(`UPDATE agent_runs SET task_id = ?, updated_at = ? WHERE task_id = ?`)
+      .run(targetTaskId, ts, sourceTaskId).changes;
+
+    const movedEvents = client.sqlite
+      .prepare(`UPDATE events SET task_id = ?, updated_at = ? WHERE task_id = ?`)
+      .run(targetTaskId, ts, sourceTaskId).changes;
+
+    client.sqlite
+      .prepare(`UPDATE events_fts SET task_id = ? WHERE task_id = ?`)
+      .run(targetTaskId, sourceTaskId);
+
+    const movedCheckpoints = client.sqlite
+      .prepare(`UPDATE checkpoints SET task_id = ?, updated_at = ? WHERE task_id = ?`)
+      .run(targetTaskId, ts, sourceTaskId).changes;
+
+    if (getActiveTaskId(client) === sourceTaskId) {
+      setActiveTaskId(client, targetTaskId);
+    }
+
+    client.sqlite
+      .prepare(`UPDATE tasks SET status = 'merged', updated_at = ? WHERE id = ?`)
+      .run(ts, sourceTaskId);
+
+    client.sqlite
+      .prepare(`UPDATE tasks SET updated_at = ? WHERE id = ?`)
+      .run(ts, targetTaskId);
+
+    const latestRun = client.sqlite
+      .prepare(`SELECT id, agent FROM agent_runs WHERE task_id = ? ORDER BY started_at DESC LIMIT 1`)
+      .get(targetTaskId) as { id: string; agent: string } | undefined;
+
+    const mergeEventId = newId();
+    const summary = `Merged task "${source.title}" (${sourceTaskId.slice(0, 10)})`;
+    const payload = {
+      sourceTaskId,
+      sourceTitle: source.title,
+      targetTaskId,
+      movedRuns,
+      movedEvents,
+      movedCheckpoints,
+    };
+
+    client.sqlite
+      .prepare(
+        `INSERT INTO events (
+          id, project_id, task_id, agent_run_id, type, ts, agent,
+          generation_id, parent_event_id, dedupe_key, summary,
+          payload_json, raw_payload, is_derived, updated_at
+        ) VALUES (?, ?, ?, ?, 'TASK_MERGED', ?, ?, NULL, NULL, ?, ?, ?, NULL, 1, ?)`
+      )
+      .run(
+        mergeEventId,
+        target.projectId,
+        targetTaskId,
+        latestRun?.id ?? "system",
+        ts,
+        latestRun?.agent ?? "system",
+        `merge-${mergeEventId}`,
+        summary,
+        JSON.stringify(payload),
+        ts
+      );
+
+    client.sqlite
+      .prepare(
+        `INSERT INTO events_fts(event_id, task_id, type, summary, payload_text, file_paths)
+         VALUES (?, ?, 'TASK_MERGED', ?, ?, '')`
+      )
+      .run(mergeEventId, targetTaskId, summary, `${source.title} ${sourceTaskId}`);
+
+    return {
+      sourceTaskId,
+      targetTaskId,
+      movedRuns,
+      movedEvents,
+      movedCheckpoints,
+      mergeEventId,
+    };
+  });
+
+  return tx();
+}
+
+export type TaskKind = "task" | "exploration";
+
+export type TaskWithMeta = {
+  id: string;
+  projectId: string;
+  title: string;
+  status: string;
+  source: string;
+  createdAt: number;
+  updatedAt: number;
+  eventCount: number;
+  fileEditCount: number;
+  checkpointCount: number;
+  kind: TaskKind;
+};
+
+/**
+ * List tasks with event/file-edit/checkpoint counts and classify pure
+ * read-only auto-sessions (no file edits, no checkpoints) as "exploration".
+ */
+export function listTasksWithMeta(
+  client: SqliteDb,
+  projectId: string,
+  opts?: { includeMerged?: boolean }
+): TaskWithMeta[] {
+  const whereMerged = opts?.includeMerged ? "" : "AND t.status != 'merged'";
+  const rows = client.sqlite
+    .prepare(
+      `SELECT t.id, t.project_id as projectId, t.title, t.status, t.source,
+              t.created_at as createdAt, t.updated_at as updatedAt,
+              (SELECT COUNT(*) FROM events e WHERE e.task_id = t.id) as eventCount,
+              (SELECT COUNT(*) FROM events e WHERE e.task_id = t.id AND e.type = 'FILE_EDIT') as fileEditCount,
+              (SELECT COUNT(*) FROM checkpoints c WHERE c.task_id = t.id) as checkpointCount
+       FROM tasks t
+       WHERE t.project_id = ? ${whereMerged}
+       ORDER BY t.updated_at DESC`
+    )
+    .all(projectId) as Array<Omit<TaskWithMeta, "kind">>;
+
+  return rows.map((r) => ({
+    ...r,
+    kind:
+      r.source === "auto" &&
+      r.status === "open" &&
+      r.fileEditCount === 0 &&
+      r.checkpointCount === 0
+        ? "exploration"
+        : "task",
+  }));
+}
+
+const STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "what", "how", "why",
+  "are", "was", "were", "does", "into", "about", "your", "have", "will", "can",
+  "file", "files", "code", "work", "folder", "explain", "summarize", "check",
+]);
+
+function extractKeywords(text: string): Set<string> {
+  const words = text.toLowerCase().match(/[a-z0-9_]{3,}/g) ?? [];
+  const out = new Set<string>();
+  for (const w of words) {
+    if (!STOPWORDS.has(w)) out.add(w);
+  }
+  return out;
+}
+
+function touchedFilesForTask(client: SqliteDb, taskId: string): Set<string> {
+  const rows = client.sqlite
+    .prepare(
+      `SELECT payload_json as payloadJson FROM events
+       WHERE task_id = ? AND type IN ('FILE_EDIT', 'FILE_READ')`
+    )
+    .all(taskId) as Array<{ payloadJson: string }>;
+  const files = new Set<string>();
+  for (const r of rows) {
+    try {
+      const p = JSON.parse(r.payloadJson) as { path?: string };
+      if (p.path) files.add(p.path.replace(/\\/g, "/").toLowerCase());
+    } catch {
+      /* ignore */
+    }
+  }
+  return files;
+}
+
+export type RelatedTaskSuggestion = {
+  taskId: string;
+  title: string;
+  status: string;
+  source: string;
+  kind: TaskKind;
+  sharedFiles: string[];
+  sharedKeywords: string[];
+  score: number;
+};
+
+/**
+ * Suggest related non-merged tasks in the same project based on
+ * overlapping touched files (+3 each) and title keywords (+1 each).
+ */
+export function findRelatedTasks(
+  client: SqliteDb,
+  projectId: string,
+  taskId: string,
+  limit = 3
+): RelatedTaskSuggestion[] {
+  const all = listTasksWithMeta(client, projectId);
+  const current = all.find((t) => t.id === taskId);
+  if (!current) return [];
+
+  const myFiles = touchedFilesForTask(client, taskId);
+  const myKeywords = extractKeywords(current.title);
+
+  const suggestions: RelatedTaskSuggestion[] = [];
+  for (const other of all) {
+    if (other.id === taskId) continue;
+
+    const otherFiles = touchedFilesForTask(client, other.id);
+    const sharedFiles: string[] = [];
+    for (const f of myFiles) {
+      if (otherFiles.has(f)) sharedFiles.push(f);
+    }
+
+    const otherKeywords = extractKeywords(other.title);
+    const sharedKeywords: string[] = [];
+    for (const k of myKeywords) {
+      if (otherKeywords.has(k)) sharedKeywords.push(k);
+    }
+
+    const score = sharedFiles.length * 3 + sharedKeywords.length;
+    if (score > 0) {
+      suggestions.push({
+        taskId: other.id,
+        title: other.title,
+        status: other.status,
+        source: other.source,
+        kind: other.kind,
+        sharedFiles,
+        sharedKeywords,
+        score,
+      });
+    }
+  }
+
+  suggestions.sort((a, b) => b.score - a.score);
+  return suggestions.slice(0, limit);
+}
+
+export function resolveTaskId(
+  client: SqliteDb,
+  projectId: string,
+  idOrPrefix: string
+): string | null {
+  const rows = client.sqlite
+    .prepare(`SELECT id FROM tasks WHERE project_id = ? AND (id = ? OR id LIKE ?) LIMIT 2`)
+    .all(projectId, idOrPrefix, `${idOrPrefix}%`) as Array<{ id: string }>;
+  return rows.length === 1 ? rows[0].id : null;
+}
+
+export type RedactExistingResult = {
+  tasksUpdated: number;
+  eventsUpdated: number;
+  valuesRedacted: number;
+};
+
+/**
+ * Scrub secrets from existing local tasks, events, and FTS rows,
+ * then enable secure_delete, truncate WAL, and VACUUM so deleted
+ * secret bytes do not remain in unallocated SQLite/WAL pages.
+ */
+export function redactExistingLocalData(client: SqliteDb): RedactExistingResult {
+  client.sqlite.pragma("secure_delete = ON");
+
+  let tasksUpdated = 0;
+  let eventsUpdated = 0;
+  let valuesRedacted = 0;
+
+  const tx = client.sqlite.transaction(() => {
+    const ts = nowMs();
+
+    const taskRows = client.sqlite
+      .prepare(`SELECT id, title FROM tasks`)
+      .all() as Array<{ id: string; title: string }>;
+    const updTask = client.sqlite.prepare(`UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?`);
+    const delTaskFts = client.sqlite.prepare(`DELETE FROM tasks_fts WHERE task_id = ?`);
+    const insTaskFts = client.sqlite.prepare(`INSERT INTO tasks_fts(task_id, title) VALUES (?, ?)`);
+
+    for (const t of taskRows) {
+      const res = redactText(t.title);
+      if (res.count > 0) {
+        updTask.run(res.text, ts, t.id);
+        delTaskFts.run(t.id);
+        insTaskFts.run(t.id, res.text);
+        tasksUpdated++;
+        valuesRedacted += res.count;
+      }
+    }
+
+    const eventRows = client.sqlite
+      .prepare(
+        `SELECT id, task_id as taskId, type, summary, payload_json as payloadJson,
+                raw_payload as rawPayload, redactions
+         FROM events`
+      )
+      .all() as Array<{
+      id: string;
+      taskId: string;
+      type: string;
+      summary: string | null;
+      payloadJson: string;
+      rawPayload: string | null;
+      redactions: number;
+    }>;
+
+    const updEvent = client.sqlite.prepare(
+      `UPDATE events
+       SET summary = ?, payload_json = ?, raw_payload = ?,
+           redactions = ?, redaction_version = ?, updated_at = ?
+       WHERE id = ?`
+    );
+    const delEvFts = client.sqlite.prepare(`DELETE FROM events_fts WHERE event_id = ?`);
+    const insEvFts = client.sqlite.prepare(
+      `INSERT INTO events_fts(event_id, task_id, type, summary, payload_text, file_paths)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const e of eventRows) {
+      let rowCount = 0;
+
+      const sumRes = e.summary ? redactText(e.summary) : { text: "", count: 0 };
+      const newSummary = e.summary != null ? sumRes.text : null;
+      rowCount += sumRes.count;
+
+      let newPayloadJson = e.payloadJson;
+      let parsedPayload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(e.payloadJson) as unknown;
+        const pRes = redactDeep(parsed);
+        rowCount += pRes.count;
+        parsedPayload = (pRes.value ?? {}) as Record<string, unknown>;
+        newPayloadJson = JSON.stringify(pRes.value);
+      } catch {
+        const pRes = redactText(e.payloadJson);
+        rowCount += pRes.count;
+        newPayloadJson = pRes.text;
+      }
+
+      let newRawPayload = e.rawPayload;
+      if (e.rawPayload != null) {
+        try {
+          const parsedRaw = JSON.parse(e.rawPayload) as unknown;
+          const rRes = redactDeep(parsedRaw);
+          rowCount += rRes.count;
+          newRawPayload = JSON.stringify(rRes.value);
+        } catch {
+          const rRes = redactText(e.rawPayload);
+          rowCount += rRes.count;
+          newRawPayload = rRes.text;
+        }
+      }
+
+      if (rowCount > 0) {
+        updEvent.run(
+          newSummary,
+          newPayloadJson,
+          newRawPayload,
+          (e.redactions ?? 0) + rowCount,
+          REDACTION_VERSION,
+          ts,
+          e.id
+        );
+
+        const parts: string[] = [];
+        const paths: string[] = [];
+        if (typeof parsedPayload.text === "string") parts.push(parsedPayload.text);
+        if (typeof parsedPayload.command === "string") parts.push(parsedPayload.command);
+        if (typeof parsedPayload.message === "string") parts.push(parsedPayload.message);
+        if (typeof parsedPayload.tool === "string") parts.push(parsedPayload.tool);
+        if (typeof parsedPayload.outputTruncated === "string") parts.push(parsedPayload.outputTruncated.slice(0, 2000));
+        if (typeof parsedPayload.path === "string") paths.push(parsedPayload.path);
+
+        delEvFts.run(e.id);
+        insEvFts.run(e.id, e.taskId, e.type, newSummary ?? "", parts.join("\n"), paths.join(" "));
+
+        eventsUpdated++;
+        valuesRedacted += rowCount;
+      }
+    }
+  });
+
+  tx();
+  client.sqlite.pragma("wal_checkpoint(TRUNCATE)");
+  client.sqlite.exec("VACUUM");
+  client.sqlite.pragma("wal_checkpoint(TRUNCATE)");
+
+  return { tasksUpdated, eventsUpdated, valuesRedacted };
+}
+
+/**
+ * Re-queue all local tasks, agent runs, events, and checkpoints for cloud sync
+ * by bumping updated_at and resetting sync_state.last_push_at.
+ */
+export function requeueAllForSync(
+  client: SqliteDb,
+  projectId: string
+): { tasks: number; agentRuns: number; events: number; checkpoints: number } {
+  const ts = nowMs();
+  const tx = client.sqlite.transaction(() => {
+    const t = client.sqlite
+      .prepare(`UPDATE tasks SET updated_at = ? WHERE project_id = ?`)
+      .run(ts, projectId).changes;
+    const r = client.sqlite
+      .prepare(`UPDATE agent_runs SET updated_at = ? WHERE project_id = ?`)
+      .run(ts, projectId).changes;
+    const e = client.sqlite
+      .prepare(`UPDATE events SET updated_at = ? WHERE project_id = ?`)
+      .run(ts, projectId).changes;
+    const c = client.sqlite
+      .prepare(`UPDATE checkpoints SET updated_at = ? WHERE project_id = ?`)
+      .run(ts, projectId).changes;
+    client.sqlite
+      .prepare(`UPDATE sync_state SET last_push_at = NULL WHERE project_id = ?`)
+      .run(projectId);
+    return { tasks: t, agentRuns: r, events: e, checkpoints: c };
+  });
+  return tx();
 }

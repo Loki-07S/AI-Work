@@ -1,106 +1,139 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useState } from "react";
+import { useSearchParams } from "next/navigation";
 
-export default function LoginPage() {
+function LoginForm() {
+  const searchParams = useSearchParams();
+  const nextParam = searchParams.get("next") ?? "/dashboard";
+  const oauthError = searchParams.get("error");
   const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [mode, setMode] = useState<"login" | "register">("login");
-  const [token, setToken] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [sentMessage, setSentMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(oauthError);
 
-  async function submit(e: React.FormEvent) {
+  async function handleMagicLink(e: React.FormEvent) {
     e.preventDefault();
-    setLoading(true);
+    setSending(true);
     setError(null);
+    setSentMessage(null);
     try {
-      const res = await fetch("/api/auth/email", {
+      const res = await fetch("/api/auth/magic-link/request", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: mode, email, password }),
+        body: JSON.stringify({ email, next: nextParam }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.error ?? "failed");
-        return;
+        setError(data.error ?? "Failed to send sign-in link");
+      } else {
+        setSentMessage(
+          data.message ?? "If this email is valid, a sign-in link has been sent."
+        );
       }
-      setToken(data.token);
-      localStorage.setItem("aiwork_token", data.token);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      setSending(false);
     }
   }
 
   return (
-    <div className="mx-auto max-w-md px-6 py-16">
-      <h1 className="font-display text-3xl font-bold">
-        {mode === "login" ? "Sign in" : "Create account"}
-      </h1>
-      <p className="mt-2 text-ink/70">
-        Local capture stays offline. Login unlocks cloud sync for your workspace.
-      </p>
-      <form onSubmit={submit} className="mt-8 space-y-4">
-        <label className="block text-sm font-semibold">
-          Email
-          <input
-            className="mt-1 w-full rounded-md border border-mist bg-white px-3 py-2"
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required
-          />
-        </label>
-        <label className="block text-sm font-semibold">
-          Password
-          <input
-            className="mt-1 w-full rounded-md border border-mist bg-white px-3 py-2"
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-            minLength={8}
-          />
-        </label>
-        {error && <p className="text-sm text-red-700">{error}</p>}
-        <button
-          type="submit"
-          disabled={loading}
-          className="w-full rounded-md bg-accent px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
-        >
-          {loading ? "…" : mode === "login" ? "Sign in" : "Register"}
-        </button>
-      </form>
-      <button
-        className="mt-4 text-sm font-semibold text-accent"
-        onClick={() => setMode(mode === "login" ? "register" : "login")}
-      >
-        {mode === "login" ? "Need an account? Register" : "Have an account? Sign in"}
-      </button>
+    <div className="split">
+      <section className="hero">
+        <div className="brand">
+          <i />
+          AIWork
+        </div>
+        <div>
+          <h2>Everything your AI agents did, searchable.</h2>
+          <p style={{ maxWidth: 440, marginBottom: 24 }}>
+            One task history across Cursor and Claude Code, shared with your team.
+          </p>
+          <div className="glass">
+            <span className="m" style={{ color: "#94a3b8" }}>
+              TASK-042 · Fix Stripe retry
+            </span>
+            <div className="tl" style={{ marginTop: 10 }}>
+              <div className="ev">
+                <b>Prompt</b> <span className="m">09:31</span>
+              </div>
+              <div className="ev">
+                <b>Edited payment.ts</b> <span className="m">09:41</span>
+              </div>
+              <div className="ev" style={{ paddingBottom: 0 }}>
+                <b>Tests passed</b> <span className="m">09:52</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <span className="m">Local-first · secrets redacted · no source code stored</span>
+      </section>
 
-      {token && (
-        <div className="mt-8 rounded-md border border-mist bg-white p-4">
-          <p className="text-sm font-semibold">CLI login token</p>
-          <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-all text-xs">{token}</pre>
-          <p className="mt-3 text-sm text-ink/70">
-            Run:{" "}
-            <code className="rounded bg-mist/60 px-1">
-              aiwork login --token {"<token>"} --api {typeof window !== "undefined" ? window.location.origin : ""}
-            </code>
+      <section className="center">
+        <div className="auth">
+          <h1>Sign in</h1>
+          <p className="sub" style={{ marginBottom: 22 }}>
+            Welcome back. No passwords, ever.
+          </p>
+
+          <a
+            href={`/api/auth/github?next=${encodeURIComponent(nextParam)}`}
+            className="btn dark full"
+          >
+            Continue with GitHub
+          </a>
+
+          <div className="or">or</div>
+
+          <form onSubmit={handleMagicLink}>
+            <label className="m" htmlFor="login-email">
+              Work email
+            </label>
+            <input
+              id="login-email"
+              type="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@company.com"
+              className="in"
+              style={{ margin: "6px 0 12px" }}
+            />
+            <button type="submit" disabled={sending} className="btn pri full">
+              {sending ? "Sending link…" : "Send me a sign-in link"}
+            </button>
+          </form>
+
+          {sentMessage && (
+            <div className="card" style={{ marginTop: 16, borderColor: "#bbf7d0", background: "#f0fdf4", color: "#166534" }}>
+              {sentMessage}
+            </div>
+          )}
+
+          {error && (
+            <div className="card" style={{ marginTop: 16, borderColor: "#fecaca", background: "#fef2f2", color: "#991b1b" }}>
+              {error}
+            </div>
+          )}
+
+          <p className="m" style={{ marginTop: 18 }}>
+            By continuing you agree to the{" "}
+            <a href="/privacy" style={{ color: "var(--acc)" }}>
+              privacy policy
+            </a>
+            .
           </p>
         </div>
-      )}
-
-      <div className="mt-8 border-t border-mist pt-6">
-        <a
-          href="/api/auth/github"
-          className="inline-flex rounded-md border border-mist bg-white px-4 py-2 text-sm font-semibold"
-        >
-          Continue with GitHub
-        </a>
-      </div>
+      </section>
     </div>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense fallback={<div className="center m">Loading…</div>}>
+      <LoginForm />
+    </Suspense>
   );
 }

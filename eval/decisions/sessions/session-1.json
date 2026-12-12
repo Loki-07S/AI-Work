@@ -1,0 +1,36 @@
+{
+  "id": "session-1",
+  "events": [
+    {
+      "id": "s1_e1",
+      "type": "USER_PROMPT",
+      "ts": 1700000000000,
+      "agent": "cursor",
+      "summary": "Fix auth token storage so XSS cannot read session tokens",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s1_e2",
+      "type": "FILE_EDIT",
+      "ts": 1700000010000,
+      "agent": "cursor",
+      "summary": "Store session token in httpOnly cookie instead of localStorage in src/auth/session.ts",
+      "payload_json": "{\"path\":\"src/auth/session.ts\"}"
+    },
+    {
+      "id": "s1_e3",
+      "type": "TEST",
+      "ts": 1700000020000,
+      "agent": "cursor",
+      "summary": "auth tests passed (8/8)",
+      "payload_json": "{\"passed\":true,\"exitCode\":0}"
+    }
+  ],
+  "expected_decisions": [
+    {
+      "kind": "decision",
+      "text": "Store session tokens in httpOnly cookies instead of localStorage in src/auth/session.ts",
+      "expected_event_ids": ["s1_e1", "s1_e2"]
+    }
+  ]
+}

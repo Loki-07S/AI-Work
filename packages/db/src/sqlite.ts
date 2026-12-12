@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL,
   title TEXT NOT NULL,
+  title_source TEXT NOT NULL DEFAULT 'prompt',
   status TEXT NOT NULL DEFAULT 'open',
   source TEXT NOT NULL DEFAULT 'auto',
   created_at INTEGER NOT NULL,
@@ -93,6 +94,8 @@ CREATE TABLE IF NOT EXISTS events (
   payload_json TEXT NOT NULL,
   raw_payload TEXT,
   is_derived INTEGER NOT NULL DEFAULT 0,
+  redactions INTEGER NOT NULL DEFAULT 0,
+  redaction_version INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_project_ts_idx ON events(project_id, ts);
@@ -124,8 +127,59 @@ CREATE TABLE IF NOT EXISTS sync_state (
   remote_project_id TEXT,
   last_push_at INTEGER,
   last_pull_at INTEGER,
-  cursor TEXT
+  cursor TEXT,
+  paused INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS continue_requests (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  target_task_id TEXT NOT NULL,
+  server_name TEXT NOT NULL DEFAULT 'aiwork',
+  conversation_id TEXT,
+  reason TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  matched_run_id TEXT,
+  from_task_id TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS continue_requests_proj_idx ON continue_requests(project_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS mcp_tool_dedup (
+  tool_use_id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_summaries (
+  task_id TEXT PRIMARY KEY,
+  events_hash TEXT NOT NULL,
+  summary_text TEXT NOT NULL,
+  cited_event_ids_json TEXT NOT NULL,
+  model TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'decision',
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'proposed',
+  confidence REAL NOT NULL DEFAULT 0.5,
+  verified INTEGER NOT NULL DEFAULT 0,
+  verdict TEXT NOT NULL DEFAULT 'pending',
+  source_event_ids_json TEXT NOT NULL DEFAULT '[]',
+  evidence_json TEXT,
+  author_user_id TEXT,
+  is_remote INTEGER NOT NULL DEFAULT 0,
+  task_events_hash TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS decisions_task_idx ON decisions(task_id);
 `);
 
   // FTS tables — create if missing
@@ -152,4 +206,59 @@ CREATE VIRTUAL TABLE tasks_fts USING fts5(
 );
 `);
   }
+
+  // Idempotent column migrations for existing DBs
+  const ensureCols = (table: string, defs: Array<[string, string]>) => {
+    const existing = new Set(
+      (sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+        (c) => c.name
+      )
+    );
+    for (const [col, ddl] of defs) {
+      if (!existing.has(col)) {
+        sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl};`);
+      }
+    }
+  };
+
+  ensureCols("projects", [
+    ["sync_level", "TEXT NOT NULL DEFAULT 'metadata_only'"],
+    ["remote_project_id", "TEXT"],
+  ]);
+  ensureCols("tasks", [
+    ["title_source", "TEXT NOT NULL DEFAULT 'prompt'"],
+    ["is_remote", "INTEGER NOT NULL DEFAULT 0"],
+    ["is_private", "INTEGER NOT NULL DEFAULT 0"],
+    ["author_user_id", "TEXT"],
+    ["author_name", "TEXT"],
+  ]);
+  ensureCols("agent_runs", [
+    ["user_id", "TEXT"],
+    ["device_id", "TEXT"],
+    ["git_branch", "TEXT"],
+    ["start_head_sha", "TEXT"],
+    ["is_remote", "INTEGER NOT NULL DEFAULT 0"],
+  ]);
+  ensureCols("events", [
+    ["redactions", "INTEGER NOT NULL DEFAULT 0"],
+    ["redaction_version", "INTEGER NOT NULL DEFAULT 1"],
+    ["user_id", "TEXT"],
+    ["is_remote", "INTEGER NOT NULL DEFAULT 0"],
+  ]);
+  ensureCols("checkpoints", [
+    ["user_id", "TEXT"],
+    ["is_remote", "INTEGER NOT NULL DEFAULT 0"],
+    ["kind", "TEXT NOT NULL DEFAULT 'commit'"],
+    ["snapshot_ref", "TEXT"],
+    ["tree_hash", "TEXT"],
+    ["run_id", "TEXT"],
+    ["event_seq", "INTEGER"],
+    ["trigger", "TEXT"],
+    ["stats_json", "TEXT"],
+    ["skipped_json", "TEXT"],
+  ]);
+  ensureCols("sync_state", [
+    ["paused", "INTEGER NOT NULL DEFAULT 0"],
+    ["last_error", "TEXT"],
+  ]);
 }

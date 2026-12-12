@@ -1,46 +1,36 @@
 import { NextRequest, NextResponse } from "next/server";
-import { userFromAuthHeader } from "@/lib/auth";
-import { getSql, migrateCloud } from "@/lib/db";
+import { z } from "zod";
+import { handleApiError } from "@/lib/http";
+import { authErrorResponse, resolveTenantContext } from "@/lib/tenant";
+import { pullSyncService } from "@/services/sync.service";
+
+const pullQuerySchema = z.object({
+  projectId: z.string().trim().min(1),
+  since: z.coerce.number().int().min(0).default(0),
+  cursor: z.string().max(64).optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(200),
+});
 
 export async function GET(req: NextRequest) {
+  const res = await resolveTenantContext(req);
+  if (!res.ok) return authErrorResponse(res);
+
   try {
-    await migrateCloud();
+    const parsed = pullQuerySchema.parse({
+      projectId: req.nextUrl.searchParams.get("projectId") ?? "",
+      since: req.nextUrl.searchParams.get("since") ?? "0",
+      cursor: req.nextUrl.searchParams.get("cursor") || undefined,
+      limit: req.nextUrl.searchParams.get("limit") || "200",
+    });
+    const data = await pullSyncService(
+      res.ctx,
+      parsed.projectId,
+      parsed.since,
+      parsed.cursor,
+      parsed.limit
+    );
+    return NextResponse.json(data);
   } catch (err) {
-    return NextResponse.json({ error: String(err) }, { status: 503 });
+    return handleApiError(err);
   }
-
-  const user = await userFromAuthHeader(req.headers.get("authorization"));
-  if (!user) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-
-  const projectId = req.nextUrl.searchParams.get("projectId");
-  const since = req.nextUrl.searchParams.get("since");
-  if (!projectId) {
-    return NextResponse.json({ error: "projectId required" }, { status: 400 });
-  }
-
-  const db = getSql();
-  const owned = await db`
-    SELECT id FROM projects WHERE id = ${projectId} AND owner_user_id = ${user.id} LIMIT 1
-  `;
-  if (!owned[0]) {
-    // Also allow if user is in same org — simplified: deny if not owner for V1
-    return NextResponse.json({ error: "project not found" }, { status: 404 });
-  }
-
-  const sinceNum = since ? Number(since) : 0;
-
-  const tasks = await db`
-    SELECT * FROM tasks WHERE project_id = ${projectId} AND updated_at > ${sinceNum}
-  `;
-  const agentRuns = await db`
-    SELECT * FROM agent_runs WHERE project_id = ${projectId} AND updated_at > ${sinceNum}
-  `;
-  const events = await db`
-    SELECT * FROM events WHERE project_id = ${projectId} AND updated_at > ${sinceNum}
-  `;
-  const checkpoints = await db`
-    SELECT * FROM checkpoints WHERE project_id = ${projectId} AND updated_at > ${sinceNum}
-  `;
-
-  return NextResponse.json({ tasks, agentRuns, events, checkpoints });
 }

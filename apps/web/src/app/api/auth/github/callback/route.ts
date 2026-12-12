@@ -1,75 +1,58 @@
+import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { createSession, upsertGithubUser } from "@/lib/auth";
-import { migrateCloud } from "@/lib/db";
+import { getAppUrl } from "@/lib/env";
+import { clientIp, GH_OAUTH_COOKIE, sessionCookieOptions } from "@/lib/tenant";
+import { completeGithubLoginService } from "@/services/auth.service";
+
+function safeEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ba.length !== bb.length) return false;
+  return timingSafeEqual(ba, bb);
+}
 
 export async function GET(req: NextRequest) {
+  const appUrl = getAppUrl();
   const code = req.nextUrl.searchParams.get("code");
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
-  if (!code) {
-    return NextResponse.redirect(`${appUrl}/login?error=missing_code`);
+  const state = req.nextUrl.searchParams.get("state");
+  const cookieRaw = req.cookies.get(GH_OAUTH_COOKIE)?.value;
+
+  if (!code || !state || !cookieRaw) {
+    return NextResponse.redirect(`${appUrl}/login?error=invalid_state`);
   }
-  if (!process.env.GITHUB_CLIENT_ID || !process.env.GITHUB_CLIENT_SECRET) {
-    return NextResponse.redirect(`${appUrl}/login?error=github_not_configured`);
+
+  let parsedCookie: { state?: string; verifier?: string } = {};
+  try {
+    parsedCookie = JSON.parse(cookieRaw) as { state?: string; verifier?: string };
+  } catch {
+    return NextResponse.redirect(`${appUrl}/login?error=invalid_state`);
+  }
+
+  if (!parsedCookie.state || !parsedCookie.verifier || !safeEqual(state, parsedCookie.state)) {
+    return NextResponse.redirect(`${appUrl}/login?error=invalid_state`);
   }
 
   try {
-    await migrateCloud();
-    const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        client_id: process.env.GITHUB_CLIENT_ID,
-        client_secret: process.env.GITHUB_CLIENT_SECRET,
-        code,
-      }),
+    const result = await completeGithubLoginService({
+      code,
+      codeVerifier: parsedCookie.verifier,
+      userAgent: req.headers.get("user-agent"),
+      ip: clientIp(req),
     });
-    const tokenJson = (await tokenRes.json()) as { access_token?: string };
-    if (!tokenJson.access_token) {
-      return NextResponse.redirect(`${appUrl}/login?error=token`);
+
+    if (!result.ok) {
+      return NextResponse.redirect(`${appUrl}/login?error=${encodeURIComponent(result.error)}`);
     }
 
-    const userRes = await fetch("https://api.github.com/user", {
-      headers: {
-        authorization: `Bearer ${tokenJson.access_token}`,
-        accept: "application/json",
-      },
-    });
-    const ghUser = (await userRes.json()) as {
-      id: number;
-      login: string;
-      email?: string | null;
-      name?: string | null;
-    };
-
-    let email = ghUser.email ?? null;
-    if (!email) {
-      const emailsRes = await fetch("https://api.github.com/user/emails", {
-        headers: {
-          authorization: `Bearer ${tokenJson.access_token}`,
-          accept: "application/json",
-        },
-      });
-      const emails = (await emailsRes.json()) as Array<{
-        email: string;
-        primary: boolean;
-        verified: boolean;
-      }>;
-      email =
-        emails.find((e) => e.primary && e.verified)?.email ??
-        emails.find((e) => e.verified)?.email ??
-        `${ghUser.login}@users.noreply.github.com`;
-    }
-
-    const userId = await upsertGithubUser({
-      githubId: String(ghUser.id),
-      email,
-      name: ghUser.name ?? ghUser.login,
-    });
-    const token = await createSession(userId);
-    return NextResponse.redirect(`${appUrl}/login?token=${token}`);
+    const dest = result.needsOnboarding ? `${appUrl}/onboarding` : `${appUrl}/dashboard`;
+    const res = NextResponse.redirect(dest);
+    res.cookies.delete(GH_OAUTH_COOKIE);
+    res.cookies.set(
+      sessionCookieOptions(result.expiresAt).name,
+      result.rawSessionToken,
+      sessionCookieOptions(result.expiresAt)
+    );
+    return res;
   } catch {
     return NextResponse.redirect(`${appUrl}/login?error=callback_failed`);
   }

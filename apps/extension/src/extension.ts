@@ -1,4 +1,4 @@
-﻿import * as vscode from "vscode";
+import * as vscode from "vscode";
 import {
   createTask,
   ensureProject,
@@ -10,16 +10,8 @@ import {
   searchLocal,
   setActiveTaskId,
   createCheckpoint,
-  insertNormalizedEvents,
 } from "@aiwork/db";
-import { nowMs } from "@aiwork/core";
-import type { NormalizedEvent } from "@aiwork/core";
 import { execFileSync } from "node:child_process";
-import * as path from "node:path";
-
-// ── Constants ──────────────────────────────────────────────────────────────────
-const INACTIVITY_MS = 30 * 60 * 1000; // 30 min gap → new task
-const SESSION_ID = "vscode-ext";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -34,62 +26,6 @@ function withDb<T>(fn: (client: ReturnType<typeof openSqlite>, projectId: string
   try {
     const project = ensureProject(client, root);
     return fn(client, project.id);
-  } finally {
-    client.sqlite.close();
-  }
-}
-
-/** Ensure there is an active task. Auto-creates one if none exists or
- *  if the last event was more than INACTIVITY_MS ago. Returns the taskId. */
-function ensureActiveTask(
-  client: ReturnType<typeof openSqlite>,
-  projectId: string,
-  hint: string
-): string {
-  const currentId = getActiveTaskId(client);
-
-  // Check if current task still "fresh" (recent event within inactivity window)
-  if (currentId) {
-    const rows = client.sqlite
-      .prepare(`SELECT ts FROM events WHERE task_id = ? ORDER BY ts DESC LIMIT 1`)
-      .all(currentId) as { ts: number }[];
-    const lastTs = rows[0]?.ts ?? 0;
-    if (nowMs() - lastTs < INACTIVITY_MS) {
-      return currentId; // still active, keep it
-    }
-  }
-
-  // No active task or inactivity gap → create a new one
-  const title = `Session — ${hint} — ${new Date().toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}`;
-  const newId = createTask(client, projectId, title, "auto");
-  setActiveTaskId(client, newId);
-  return newId;
-}
-
-function captureEvent(
-  type: NormalizedEvent["type"],
-  payload: Record<string, unknown>,
-  hintForTask: string,
-  dedupeKey?: string
-) {
-  const root = projectRoot();
-  if (!root) return;
-  const client = openSqlite(root);
-  try {
-    const project = ensureProject(client, root);
-    const taskId = ensureActiveTask(client, project.id, hintForTask);
-    const ev: NormalizedEvent = {
-      type,
-      ts: nowMs(),
-      agent: "cursor",
-      externalSessionId: SESSION_ID,
-      summary: "",
-      payload,
-      dedupeKey: dedupeKey ?? null,
-    };
-    insertNormalizedEvents(client, project.id, [ev]);
-  } catch {
-    // never crash the editor
   } finally {
     client.sqlite.close();
   }
@@ -226,57 +162,6 @@ export function activate(context: vscode.ExtensionContext) {
     filesProvider.refresh();
   };
 
-  // ── Capture: file saves (FILE_EDIT) — auto-creates task on first save ──────
-  context.subscriptions.push(
-    vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.uri.scheme !== "file") return;
-      const filePath = doc.uri.fsPath;
-      if (filePath.includes(".aiwork")) return;
-      const hint = path.basename(filePath);
-      captureEvent("FILE_EDIT", { path: filePath, saved: true }, hint, `fe-save-${filePath}`);
-      refreshAll();
-    })
-  );
-
-  // ── Capture: file opens (FILE_READ) ───────────────────────────────────────
-  let lastOpenedFile = "";
-  context.subscriptions.push(
-    vscode.window.onDidChangeActiveTextEditor((editor) => {
-      if (!editor || editor.document.uri.scheme !== "file") return;
-      const filePath = editor.document.uri.fsPath;
-      if (filePath === lastOpenedFile || filePath.includes(".aiwork")) return;
-      lastOpenedFile = filePath;
-      const hint = path.basename(filePath);
-      // Only capture FILE_READ if a task already exists (don't auto-create on mere file open)
-      const root = projectRoot();
-      if (!root) return;
-      const client = openSqlite(root);
-      try {
-        const taskId = getActiveTaskId(client);
-        if (!taskId) return; // no task yet — wait for a real action
-        captureEvent("FILE_READ", { path: filePath }, hint, `fr-open-${filePath}-${Date.now()}`);
-      } finally {
-        client.sqlite.close();
-      }
-      refreshAll();
-    })
-  );
-
-  // ── Capture: terminal open/close (COMMAND) ────────────────────────────────
-  context.subscriptions.push(
-    vscode.window.onDidOpenTerminal((terminal) => {
-      captureEvent("COMMAND", { command: terminal.name, event: "terminal_opened" }, terminal.name);
-    }),
-    vscode.window.onDidCloseTerminal((terminal) => {
-      captureEvent("COMMAND", {
-        command: terminal.name,
-        exitCode: terminal.exitStatus?.code ?? null,
-        event: "terminal_closed",
-      }, terminal.name);
-      refreshAll();
-    })
-  );
-
   // ── Commands ─────────────────────────────────────────────────────────────
   context.subscriptions.push(
     vscode.commands.registerCommand("aiwork.refresh", refreshAll),
@@ -368,7 +253,7 @@ export function activate(context: vscode.ExtensionContext) {
       withDb((client, projectId) => {
         const taskId = getActiveTaskId(client);
         if (!taskId) {
-          vscode.window.showWarningMessage("AIWork: no active task — save a file first to auto-create one");
+          vscode.window.showWarningMessage("AIWork: pin an active task first");
           return;
         }
         try {
@@ -389,8 +274,6 @@ export function activate(context: vscode.ExtensionContext) {
   // Auto-refresh every 5s
   const interval = setInterval(refreshAll, 5000);
   context.subscriptions.push({ dispose: () => clearInterval(interval) });
-
-  vscode.window.showInformationMessage("AIWork active — tasks auto-create on first file save.");
 }
 
 export function deactivate() {}

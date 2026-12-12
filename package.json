@@ -7,7 +7,13 @@
     "build": "pnpm -r run build",
     "dev:cli": "pnpm --filter @aiwork/cli dev",
     "typecheck": "pnpm -r run typecheck",
-    "aiwork": "pnpm --filter @aiwork/cli exec node dist/bin.js"
+    "aiwork": "pnpm --filter @aiwork/cli exec node dist/bin.js",
+    "db:migrate": "node apps/web/scripts/migrate.mjs",
+    "test:rls": "node --test apps/web/test/rls.integration.test.mjs",
+    "seed:long-task": "node apps/cli/dist/seed-long-task.js",
+    "eval:decisions": "node eval/decisions/run.mjs",
+    "bench:hook": "node scripts/bench-hook.mjs",
+    "bench:snapshot": "node scripts/bench-snapshot.mjs"
   },
   "engines": {
     "node": ">=18"

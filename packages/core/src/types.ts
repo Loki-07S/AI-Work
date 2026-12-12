@@ -33,6 +33,8 @@ export type NormalizedEvent = {
   payload: Record<string, unknown>;
   rawPayload?: unknown;
   isDerived?: boolean;
+  redactions?: number;
+  redactionVersion?: number;
   externalSessionId: string;
   model?: string | null;
 };

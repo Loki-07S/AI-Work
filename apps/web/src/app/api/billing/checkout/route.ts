@@ -1,58 +1,62 @@
 import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
-import { userFromAuthHeader } from "@/lib/auth";
-import { getSql, migrateCloud } from "@/lib/db";
+import { z } from "zod";
+import { getAppUrl } from "@/lib/env";
+import { handleApiError } from "@/lib/http";
+import { authErrorResponse, resolveTenantContext } from "@/lib/tenant";
+import {
+  getBillingContextService,
+  setOrgStripeCustomerService,
+} from "@/services/org.service";
+
+const checkoutSchema = z.object({
+  plan: z.enum(["pro", "team"]).default("pro"),
+});
 
 export async function POST(req: NextRequest) {
-  const user = await userFromAuthHeader(req.headers.get("authorization"));
-  if (!user) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  const res = await resolveTenantContext(req, { allowBearer: false });
+  if (!res.ok) return authErrorResponse(res);
 
-  if (!process.env.STRIPE_SECRET_KEY) {
-    return NextResponse.json(
-      { error: "Stripe not configured (set STRIPE_SECRET_KEY)" },
-      { status: 501 }
-    );
-  }
+  try {
+    const body = checkoutSchema.parse(await req.json().catch(() => ({})));
+    const info = await getBillingContextService(res.ctx);
 
-  await migrateCloud();
-  const body = (await req.json()) as { plan?: string };
-  const plan = body.plan ?? "pro";
-  const priceId =
-    plan === "team" ? process.env.STRIPE_PRICE_TEAM : process.env.STRIPE_PRICE_PRO;
-  if (!priceId) {
-    return NextResponse.json({ error: "Stripe price id missing for plan" }, { status: 501 });
-  }
+    if (!process.env.STRIPE_SECRET_KEY) {
+      return NextResponse.json(
+        { error: "Stripe not configured (set STRIPE_SECRET_KEY)" },
+        { status: 501 }
+      );
+    }
 
-  const db = getSql();
-  const orgs = await db`
-    SELECT o.id, o.stripe_customer_id FROM organizations o
-    JOIN org_members m ON m.org_id = o.id
-    WHERE m.user_id = ${user.id}
-    LIMIT 1
-  `;
-  const org = orgs[0] as { id: string; stripe_customer_id: string | null } | undefined;
-  if (!org) return NextResponse.json({ error: "no organization" }, { status: 400 });
+    const priceId =
+      body.plan === "team" ? process.env.STRIPE_PRICE_TEAM : process.env.STRIPE_PRICE_PRO;
+    if (!priceId) {
+      return NextResponse.json({ error: "Stripe price id missing for plan" }, { status: 501 });
+    }
 
-  const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
-  let customerId = org.stripe_customer_id;
-  if (!customerId) {
-    const customer = await stripe.customers.create({
-      email: user.email,
-      metadata: { orgId: org.id, userId: user.id },
+    const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+    let customerId = info.stripe_customer_id;
+    if (!customerId) {
+      const customer = await stripe.customers.create({
+        email: info.email,
+        metadata: { orgId: res.ctx.orgId, userId: res.ctx.userId },
+      });
+      customerId = customer.id;
+      await setOrgStripeCustomerService(res.ctx, customerId);
+    }
+
+    const appUrl = getAppUrl();
+    const session = await stripe.checkout.sessions.create({
+      mode: "subscription",
+      customer: customerId,
+      line_items: [{ price: priceId, quantity: 1 }],
+      success_url: `${appUrl}/billing?success=1`,
+      cancel_url: `${appUrl}/billing?canceled=1`,
+      metadata: { orgId: res.ctx.orgId, plan: body.plan },
     });
-    customerId = customer.id;
-    await db`UPDATE organizations SET stripe_customer_id = ${customerId} WHERE id = ${org.id}`;
+
+    return NextResponse.json({ url: session.url });
+  } catch (err) {
+    return handleApiError(err);
   }
-
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
-  const session = await stripe.checkout.sessions.create({
-    mode: "subscription",
-    customer: customerId,
-    line_items: [{ price: priceId, quantity: 1 }],
-    success_url: `${appUrl}/billing?success=1`,
-    cancel_url: `${appUrl}/billing?canceled=1`,
-    metadata: { orgId: org.id, plan },
-  });
-
-  return NextResponse.json({ url: session.url });
 }

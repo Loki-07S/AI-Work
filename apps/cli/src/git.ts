@@ -5,6 +5,7 @@ function run(cwd: string, args: string[]): string {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   }).trim();
 }
 
@@ -34,6 +35,61 @@ export function gitIsDirty(cwd: string): boolean {
   return status.length > 0;
 }
 
+export function gitCommitExists(cwd: string, commit: string): boolean {
+  try {
+    run(cwd, ["cat-file", "-e", `${commit}^{commit}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeGitRemote(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  // scp-style: git@github.com:org/repo.git
+  const scpMatch = trimmed.match(/^(?:[^@]+@)?([^:/]+):(.+)$/);
+  if (scpMatch && !trimmed.includes("://")) {
+    const host = scpMatch[1].toLowerCase();
+    const repoPath = scpMatch[2].replace(/^\/+/, "").replace(/\.git$/i, "").replace(/\/+$/, "").toLowerCase();
+    return `${host}/${repoPath}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const repoPath = parsed.pathname.replace(/^\/+/, "").replace(/\.git$/i, "").replace(/\/+$/, "").toLowerCase();
+    return host && repoPath ? `${host}/${repoPath}` : null;
+  } catch {
+    return null;
+  }
+}
+
+export function gitNormalizedRemote(cwd: string): string | null {
+  try {
+    const raw = run(cwd, ["config", "--get", "remote.origin.url"]);
+    return normalizeGitRemote(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function gitHooksDir(cwd: string): string | null {
+  try {
+    const custom = run(cwd, ["config", "--get", "core.hooksPath"]);
+    if (custom) {
+      const resolved = cwd ? `${cwd.replace(/[\\/]+$/, "")}/${custom}` : custom;
+      // Husky v9 sets core.hooksPath to .husky/_ while user hooks live in .husky/
+      if (/[\\/]_$/.test(resolved)) {
+        return resolved.slice(0, -2);
+      }
+      return resolved;
+    }
+  } catch {
+    // core.hooksPath not set
+  }
+  return null;
+}
+
 export function gitCreateBackupRef(cwd: string, label: string): string {
   const ref = `refs/aiwork/backup-${label.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40)}-${Date.now()}`;
   run(cwd, ["update-ref", ref, "HEAD"]);
@@ -41,7 +97,7 @@ export function gitCreateBackupRef(cwd: string, label: string): string {
 }
 
 export function gitStashPush(cwd: string, message: string): void {
-  run(cwd, ["stash", "push", "-u", "-m", message]);
+  run(cwd, ["stash", "push", "-u", "-m", message, "--", ".", ":(exclude).husky/post-commit"]);
 }
 
 export function gitCheckoutCommit(cwd: string, commit: string): void {

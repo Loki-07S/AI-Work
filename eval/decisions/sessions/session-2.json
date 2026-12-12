@@ -1,0 +1,65 @@
+{
+  "id": "session-2",
+  "events": [
+    {
+      "id": "s2_e1",
+      "type": "USER_PROMPT",
+      "ts": 1700001000000,
+      "agent": "cursor",
+      "summary": "Paginate timeline events cleanly",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s2_e2",
+      "type": "FILE_EDIT",
+      "ts": 1700001010000,
+      "agent": "cursor",
+      "summary": "Implemented offset pagination in src/api/tasks.ts",
+      "payload_json": "{\"path\":\"src/api/tasks.ts\"}"
+    },
+    {
+      "id": "s2_e3",
+      "type": "TEST",
+      "ts": 1700001020000,
+      "agent": "cursor",
+      "summary": "pagination test failed: duplicate rows when new events inserted",
+      "payload_json": "{\"passed\":false,\"exitCode\":1}"
+    },
+    {
+      "id": "s2_e4",
+      "type": "RESTORE",
+      "ts": 1700001030000,
+      "agent": "cursor",
+      "summary": "Restored checkpoint before offset pagination",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s2_e5",
+      "type": "FILE_EDIT",
+      "ts": 1700001040000,
+      "agent": "cursor",
+      "summary": "Switched to keyset cursor pagination (ts, id) in src/api/tasks.ts",
+      "payload_json": "{\"path\":\"src/api/tasks.ts\"}"
+    },
+    {
+      "id": "s2_e6",
+      "type": "TEST",
+      "ts": 1700001050000,
+      "agent": "cursor",
+      "summary": "pagination test passed",
+      "payload_json": "{\"passed\":true,\"exitCode\":0}"
+    }
+  ],
+  "expected_decisions": [
+    {
+      "kind": "rejected_approach",
+      "text": "Offset pagination in src/api/tasks.ts caused duplicate rows and was reverted",
+      "expected_event_ids": ["s2_e2", "s2_e3", "s2_e4"]
+    },
+    {
+      "kind": "decision",
+      "text": "Use keyset cursor pagination (ts, id) in src/api/tasks.ts",
+      "expected_event_ids": ["s2_e5", "s2_e6"]
+    }
+  ]
+}

@@ -12,6 +12,7 @@ dist/
 out/
 coverage/
 .turbo/
+.test-dist/
 *.log
 
 *.ndjson

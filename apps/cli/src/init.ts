@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureAiworkDir, openSqlite, ensureProject } from "@aiwork/db";
+import { gitHooksDir, gitNormalizedRemote, isGitRepo } from "./git.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -18,15 +19,12 @@ const CURSOR_HOOK_EVENTS = [
   "sessionEnd",
   "beforeSubmitPrompt",
   "afterAgentResponse",
-  "afterAgentThought",
-  "preToolUse",
   "postToolUse",
   "postToolUseFailure",
   "beforeShellExecution",
   "afterShellExecution",
   "beforeMCPExecution",
   "afterMCPExecution",
-  "beforeReadFile",
   "afterFileEdit",
   "subagentStart",
   "subagentStop",
@@ -34,14 +32,18 @@ const CURSOR_HOOK_EVENTS = [
   "stop",
 ] as const;
 
+const DROPPED_OR_OPTIN_CURSOR_HOOKS = ["afterAgentThought", "preToolUse", "beforeReadFile"] as const;
+
 export function initProject(
   projectRoot: string,
-  opts: { agent?: "cursor" | "claude_code" | "both" } = {}
-): void {
+  opts: { agent?: "cursor" | "claude_code" | "both"; includeReadHook?: boolean } = {}
+): string[] {
   const agent = opts.agent ?? "cursor";
+  const gitRoots = findGitRoots(projectRoot);
+  const primaryRemote = gitRoots[0] ? gitNormalizedRemote(gitRoots[0]) : null;
   ensureAiworkDir(projectRoot);
   const client = openSqlite(projectRoot);
-  ensureProject(client, projectRoot);
+  ensureProject(client, projectRoot, undefined, primaryRemote);
   client.sqlite.close();
 
   // gitignore
@@ -57,14 +59,101 @@ export function initProject(
   }
 
   if (agent === "cursor" || agent === "both") {
-    installCursorHooks(projectRoot);
+    installCursorHooks(projectRoot, opts.includeReadHook);
+    installCursorMcp(projectRoot);
   }
   if (agent === "claude_code" || agent === "both") {
     installClaudeHooks(projectRoot);
   }
+  for (const gitRoot of gitRoots) {
+    installGitPostCommitHook(projectRoot, gitRoot);
+  }
+  return gitRoots;
 }
 
-function installCursorHooks(projectRoot: string): void {
+export function findGitRoots(projectRoot: string): string[] {
+  if (isGitRepo(projectRoot)) return [projectRoot];
+  const found: string[] = [];
+  try {
+    for (const entry of fs.readdirSync(projectRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+      const sub = path.join(projectRoot, entry.name);
+      if (fs.existsSync(path.join(sub, ".git")) && isGitRepo(sub)) {
+        found.push(sub);
+      }
+    }
+  } catch {
+    // ignore unreadable directories
+  }
+  return found;
+}
+
+function installGitPostCommitHook(projectRoot: string, gitRoot: string): void {
+  const customHooks = gitHooksDir(gitRoot);
+  const hooksDir = customHooks ? path.resolve(customHooks) : path.join(gitRoot, ".git", "hooks");
+  if (!customHooks && !fs.existsSync(path.join(gitRoot, ".git"))) return;
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const hookPath = path.join(hooksDir, "post-commit");
+  const nodeExe = process.execPath.replace(/\\/g, "/");
+  const binJs = path.resolve(__dirname, "bin.js").replace(/\\/g, "/");
+  const normRoot = projectRoot.replace(/\\/g, "/");
+  const normGit = gitRoot.replace(/\\/g, "/");
+  const marker = "# AIWork auto-checkpoint";
+  const snippet = [
+    marker,
+    `"${nodeExe}" -e "require('child_process').spawn(process.execPath, ['${binJs}', 'snapshot-trigger', '--trigger', 'commit', '--label', 'auto-commit', '--root', '${normRoot}', '--git-dir', '${normGit}'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()" >/dev/null 2>&1 || true`,
+  ].join("\n");
+
+  if (fs.existsSync(hookPath)) {
+    const existing = fs.readFileSync(hookPath, "utf8");
+    if (existing.includes(marker)) {
+      const updated = existing.replace(
+        /# AIWork auto-checkpoint[\s\S]*?(?=\n#|\n*$)/,
+        snippet
+      );
+      fs.writeFileSync(hookPath, updated, { mode: 0o755 });
+    } else {
+      fs.appendFileSync(hookPath, `\n${snippet}\n`);
+    }
+  } else {
+    fs.writeFileSync(hookPath, `#!/bin/sh\n${snippet}\n`, { mode: 0o755 });
+  }
+  try {
+    fs.chmodSync(hookPath, 0o755);
+  } catch {
+    // ignore chmod on Windows
+  }
+}
+
+function mcpServerPath(): string {
+  return path.resolve(__dirname, "..", "..", "mcp", "dist", "server.js");
+}
+
+function installCursorMcp(projectRoot: string): void {
+  const cursorDir = path.join(projectRoot, ".cursor");
+  fs.mkdirSync(cursorDir, { recursive: true });
+  const mcpPath = path.join(cursorDir, "mcp.json");
+  let existing: { mcpServers?: Record<string, unknown> } = { mcpServers: {} };
+  if (fs.existsSync(mcpPath)) {
+    try {
+      existing = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
+    } catch {
+      fs.copyFileSync(mcpPath, mcpPath + ".bak");
+    }
+  }
+  existing.mcpServers = existing.mcpServers ?? {};
+  existing.mcpServers.aiwork = {
+    command: "node",
+    args: [mcpServerPath()],
+    env: {
+      AIWORK_PROJECT_ROOT: projectRoot,
+    },
+  };
+  fs.writeFileSync(mcpPath, JSON.stringify(existing, null, 2) + "\n");
+}
+
+function installCursorHooks(projectRoot: string, includeReadHook = false): void {
   const cursorDir = path.join(projectRoot, ".cursor");
   fs.mkdirSync(cursorDir, { recursive: true });
   const hooksPath = path.join(cursorDir, "hooks.json");
@@ -85,7 +174,24 @@ function installCursorHooks(projectRoot: string): void {
   existing.version = existing.version ?? 1;
   existing.hooks = existing.hooks ?? {};
 
-  for (const event of CURSOR_HOOK_EVENTS) {
+  const activeEvents: string[] = [...CURSOR_HOOK_EVENTS];
+  if (includeReadHook || process.env.AIWORK_INCLUDE_READ_HOOK === "1") {
+    activeEvents.push("beforeReadFile");
+  }
+
+  for (const dropped of DROPPED_OR_OPTIN_CURSOR_HOOKS) {
+    if (activeEvents.includes(dropped)) continue;
+    const list = existing.hooks[dropped];
+    if (Array.isArray(list)) {
+      const filtered = list.filter(
+        (h) => !(h.command.includes("hook.js") && (h.command.includes("aiwork") || h.command.includes("--agent=cursor")))
+      );
+      if (filtered.length > 0) existing.hooks[dropped] = filtered;
+      else delete existing.hooks[dropped];
+    }
+  }
+
+  for (const event of activeEvents) {
     const list = existing.hooks[event] ?? [];
     const already = list.some((h) => h.command.includes("hook.js") && h.command.includes("aiwork"));
     // Also match our absolute path pattern
@@ -118,7 +224,6 @@ function installClaudeHooks(projectRoot: string): void {
 
   const events = [
     "UserPromptSubmit",
-    "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
     "Stop",

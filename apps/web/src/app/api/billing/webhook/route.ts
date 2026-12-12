@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
-import { getSql, migrateCloud, nowMs } from "@/lib/db";
+import { getSql, nowMs } from "@/lib/db";
 
 export async function POST(req: NextRequest) {
   if (!process.env.STRIPE_SECRET_KEY || !process.env.STRIPE_WEBHOOK_SECRET) {
@@ -22,7 +22,6 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  await migrateCloud();
   const db = getSql();
 
   if (event.type === "checkout.session.completed") {

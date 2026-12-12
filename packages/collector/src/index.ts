@@ -9,13 +9,41 @@ import {
   insertNormalizedEvents,
   openSqlite,
 } from "@aiwork/db";
+import {
+  isSensitiveFilePath,
+  redactDeep,
+  redactText,
+  REDACTION_VERSION,
+} from "@aiwork/redact";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export {
+  buildTitlePromptInput,
+  generateTaskTitle,
+  sanitizeGeneratedTitle,
+  TITLE_SYSTEM_PROMPT,
+  type GenerateTaskTitleOptions,
+  type GenerateTaskTitleResult,
+} from "./title.js";
+export {
+  buildSummaryDigest,
+  computeTaskEventsHash,
+  generateTaskSummary,
+  getCachedTaskSummary,
+  parseAndValidateSummary,
+  saveCachedTaskSummary,
+  type CachedSummary,
+} from "./summary.js";
 
 export type CollectResult = {
   inserted: number;
   skipped: number;
   events: NormalizedEvent[];
+  projectRoot?: string;
+  passedAfterFailure?: boolean;
 };
 
 export function cleanPath(p: string): string {
@@ -46,18 +74,143 @@ export function resolveProjectRoot(workspaceRoots?: string[] | null, cwd?: strin
   return findProjectRoot(cwd && cwd.trim() ? cleanPath(cwd) : process.cwd());
 }
 
+function safeRedactText(s: string): { text: string; count: number } {
+  try {
+    const r = redactText(s);
+    return { text: r.text, count: r.count };
+  } catch {
+    return { text: "[REDACTED:error]", count: 1 };
+  }
+}
+
+function safeRedactDeep(v: unknown): { value: unknown; count: number } {
+  try {
+    return redactDeep(v);
+  } catch {
+    return { value: "[REDACTED:error]", count: 1 };
+  }
+}
+
+const SENSITIVE_PATH_TOKEN_RE =
+  /(?:^|[\s"'`=])([^\s"'`]*?(?:\.env(?:\.[^\s"'`]*)?|\.pem|\.key|secrets\/|credentials[^\s"'`]*))(?:$|[\s"'`])/i;
+
+function commandReferencesSensitiveFile(cmd: string): boolean {
+  if (!cmd) return false;
+  if (SENSITIVE_PATH_TOKEN_RE.test(cmd)) return true;
+  const tokens = cmd.split(/[\s"'`]+/);
+  return tokens.some((t) => isSensitiveFilePath(t));
+}
+
+function stripSensitiveContents(raw: unknown): { value: unknown; strippedCount: number } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { value: raw, strippedCount: 0 };
+  }
+  const obj = { ...(raw as Record<string, unknown>) };
+  let strippedCount = 0;
+
+  const toolInput =
+    obj.tool_input && typeof obj.tool_input === "object" && !Array.isArray(obj.tool_input)
+      ? { ...(obj.tool_input as Record<string, unknown>) }
+      : null;
+
+  const filePath =
+    typeof obj.file_path === "string"
+      ? obj.file_path
+      : toolInput && typeof toolInput.file_path === "string"
+      ? toolInput.file_path
+      : toolInput && typeof toolInput.path === "string"
+      ? toolInput.path
+      : "";
+
+  if (filePath && isSensitiveFilePath(filePath)) {
+    if ("edits" in obj) {
+      obj.edits = [];
+      strippedCount++;
+    }
+    if ("content" in obj) {
+      obj.content = "[REDACTED:sensitive-file]";
+      strippedCount++;
+    }
+    if ("tool_output" in obj) {
+      obj.tool_output = "[REDACTED:sensitive-file]";
+      strippedCount++;
+    }
+    if ("tool_response" in obj) {
+      obj.tool_response = "[REDACTED:sensitive-file]";
+      strippedCount++;
+    }
+    if (toolInput) {
+      if ("content" in toolInput) {
+        toolInput.content = "[REDACTED:sensitive-file]";
+        strippedCount++;
+      }
+      if ("old_string" in toolInput) {
+        toolInput.old_string = "[REDACTED:sensitive-file]";
+        strippedCount++;
+      }
+      if ("new_string" in toolInput) {
+        toolInput.new_string = "[REDACTED:sensitive-file]";
+        strippedCount++;
+      }
+      obj.tool_input = toolInput;
+    }
+  }
+
+  const cmd =
+    typeof obj.command === "string"
+      ? obj.command
+      : toolInput && typeof toolInput.command === "string"
+      ? toolInput.command
+      : "";
+  if (cmd && commandReferencesSensitiveFile(cmd)) {
+    if ("output" in obj && obj.output != null && obj.output !== "") {
+      obj.output = "[REDACTED:sensitive-file-output]";
+      strippedCount++;
+    }
+    if ("tool_output" in obj && obj.tool_output != null && obj.tool_output !== "") {
+      obj.tool_output = "[REDACTED:sensitive-file-output]";
+      strippedCount++;
+    }
+    if ("tool_response" in obj && obj.tool_response != null && obj.tool_response !== "") {
+      obj.tool_response = "[REDACTED:sensitive-file-output]";
+      strippedCount++;
+    }
+  }
+
+  return { value: obj, strippedCount };
+}
+
 export function normalizeHookPayload(
   agent: AgentKind,
   raw: unknown
 ): NormalizedEvent[] {
-  if (agent === "cursor") return normalizeCursorHook(raw);
-  return normalizeClaudeCodeHook(raw);
+  const { value: strippedRaw, strippedCount } = stripSensitiveContents(raw);
+  const { value: redactedRaw, count: preCount } = safeRedactDeep(strippedRaw);
+
+  const events =
+    agent === "cursor"
+      ? normalizeCursorHook(redactedRaw)
+      : normalizeClaudeCodeHook(redactedRaw);
+
+  return events.map((ev) => {
+    const sumRes = safeRedactText(ev.summary);
+    const payRes = safeRedactDeep(ev.payload);
+    const rawRes = ev.rawPayload !== undefined ? safeRedactDeep(ev.rawPayload) : { value: undefined, count: 0 };
+    return {
+      ...ev,
+      summary: sumRes.text,
+      payload: (payRes.value ?? {}) as Record<string, unknown>,
+      rawPayload: rawRes.value,
+      redactions: strippedCount + preCount + sumRes.count + payRes.count + rawRes.count,
+      redactionVersion: REDACTION_VERSION,
+    };
+  });
 }
 
 export function collectHookEvent(
   agent: AgentKind,
   raw: unknown,
-  opts?: { projectRoot?: string }
+  opts?: { projectRoot?: string; preRedactions?: number }
 ): CollectResult {
   const roots =
     raw && typeof raw === "object" && Array.isArray((raw as { workspace_roots?: string[] }).workspace_roots)
@@ -69,7 +222,9 @@ export function collectHookEvent(
       : process.cwd();
 
   const projectRoot = opts?.projectRoot ?? resolveProjectRoot(roots, cwd);
-  const normalized = normalizeHookPayload(agent, raw);
+  const normalized = normalizeHookPayload(agent, raw).map((ev) =>
+    opts?.preRedactions ? { ...ev, redactions: (ev.redactions ?? 0) + opts.preRedactions } : ev
+  );
   if (normalized.length === 0) {
     return { inserted: 0, skipped: 0, events: [] };
   }
@@ -78,9 +233,86 @@ export function collectHookEvent(
   try {
     const project = ensureProject(client, projectRoot);
     const { inserted, skipped } = insertNormalizedEvents(client, project.id, normalized);
-    return { inserted, skipped, events: normalized };
+    let passedAfterFailure = false;
+    const hasPassingTest = normalized.some(
+      (e) => e.type === "TEST" && (e.payload as { passed?: boolean })?.passed === true
+    );
+    if (hasPassingTest) {
+      const taskRow = client.sqlite
+        .prepare(`SELECT task_id FROM events WHERE project_id = ? ORDER BY ts DESC LIMIT 1`)
+        .get(project.id) as { task_id: string } | undefined;
+      if (taskRow) {
+        passedAfterFailure = Boolean(
+          client.sqlite
+            .prepare(
+              `SELECT 1 FROM events
+               WHERE task_id = ? AND type = 'TEST'
+                 AND (payload_json LIKE '%"passed":false%' OR payload_json LIKE '%"exitCode":1%')
+               LIMIT 1`
+            )
+            .get(taskRow.task_id)
+        );
+      }
+    }
+    return { inserted, skipped, events: normalized, projectRoot, passedAfterFailure };
   } finally {
     client.sqlite.close();
+  }
+}
+
+export function maybeSpawnBackgroundJobs(result: CollectResult): void {
+  if (!result.projectRoot || result.inserted === 0) return;
+  const hasApiKey = Boolean(process.env.ANTHROPIC_API_KEY || process.env.GEMINI_API_KEY);
+  const shouldTitle =
+    hasApiKey &&
+    result.events.some(
+      (e) => e.type === "TASK_COMPLETED" || e.type === "FILE_EDIT" || e.type === "TEST"
+    );
+  const isStopOrComplete = result.events.some((e) => e.type === "TASK_COMPLETED");
+  const autoDecisions = ["1", "true", "yes"].includes(
+    String(process.env.AIWORK_AUTO_DECISIONS ?? "").trim().toLowerCase()
+  );
+  const autoSync = String(process.env.AIWORK_AUTO_SYNC ?? "1").trim() !== "0";
+
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const binJs = process.env.AIWORK_BIN_JS || path.resolve(here, "../../../apps/cli/dist/bin.js");
+    if (!fs.existsSync(binJs)) return;
+    const spawnBg = (args: string[]) => {
+      const child = spawn(process.execPath, [binJs, ...args], {
+        cwd: result.projectRoot!,
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.unref();
+    };
+    if (shouldTitle) spawnBg(["title-gen"]);
+    if (isStopOrComplete && hasApiKey && autoDecisions) spawnBg(["decide-sweep"]);
+    if (isStopOrComplete && autoSync) spawnBg(["sync", "--quiet"]);
+
+    // Phase B snapshot triggers (detached, non-blocking; skip if not a git repo/worktree)
+    const isGitDirOrWorktree = fs.existsSync(path.join(result.projectRoot!, ".git"));
+    const hasTurnStart = isGitDirOrWorktree && result.events.some((e) => e.type === "USER_PROMPT");
+    if (hasTurnStart) {
+      spawnBg(["snapshot-trigger", "--trigger", "turn_start", "--root", result.projectRoot!]);
+    }
+    if (isGitDirOrWorktree && isStopOrComplete) {
+      spawnBg(["snapshot-trigger", "--trigger", "turn_end", "--root", result.projectRoot!]);
+    }
+    if (isGitDirOrWorktree && result.passedAfterFailure) {
+      spawnBg([
+        "snapshot-trigger",
+        "--trigger",
+        "tests_passed",
+        "--label",
+        "Tests passing",
+        "--root",
+        result.projectRoot!,
+      ]);
+    }
+  } catch {
+    // never block hook
   }
 }
 
@@ -142,7 +374,8 @@ export async function runHookProcess(agent: AgentKind): Promise<void> {
     response = observeOnlyResponse(
       (raw as { hook_event_name?: string })?.hook_event_name ?? hookEventName
     );
-    collectHookEvent(agent, raw);
+    const result = collectHookEvent(agent, raw);
+    maybeSpawnBackgroundJobs(result);
   } catch (err) {
     // Never fail closed — log to stderr for debugging only
     const msg = err instanceof Error ? err.message : String(err);
@@ -150,3 +383,5 @@ export async function runHookProcess(agent: AgentKind): Promise<void> {
   }
   process.stdout.write(JSON.stringify(response));
 }
+
+export * from "./decisions.js";

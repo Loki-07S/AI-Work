@@ -18,8 +18,19 @@ type ClaudeHook = {
   tool_use_id?: string;
   prompt?: string;
   message?: string;
+  model?: string;
+  last_assistant_message?: string;
   [key: string]: unknown;
 };
+
+function cleanFilePath(p?: unknown): string {
+  if (typeof p !== "string") return "";
+  let s = p.trim();
+  if (/^\/[a-zA-Z]:[\\\/]/.test(s)) {
+    s = s.slice(1);
+  }
+  return s;
+}
 
 function sessionId(raw: ClaudeHook): string {
   return String(raw.session_id ?? "unknown");
@@ -39,7 +50,7 @@ export function normalizeClaudeCodeHook(rawInput: unknown): NormalizedEvent[] {
     agent: "claude_code" as const,
     generationId: null as string | null,
     externalSessionId,
-    model: null as string | null,
+    model: raw.model ? String(raw.model) : null,
     rawPayload: raw,
   };
 
@@ -83,7 +94,7 @@ export function normalizeClaudeCodeHook(rawInput: unknown): NormalizedEvent[] {
       ];
 
       if (tool === "Read" && input && typeof input === "object") {
-        const path = String((input as { file_path?: string }).file_path ?? "");
+        const path = cleanFilePath((input as { file_path?: string }).file_path);
         events.push({
           ...base,
           type: "FILE_READ",
@@ -126,10 +137,9 @@ export function normalizeClaudeCodeHook(rawInput: unknown): NormalizedEvent[] {
       ];
 
       if ((tool === "Edit" || tool === "Write" || tool === "MultiEdit") && input && typeof input === "object") {
-        const path = String(
+        const path = cleanFilePath(
           (input as { file_path?: string }).file_path ??
-            (input as { path?: string }).path ??
-            ""
+            (input as { path?: string }).path
         );
         const oldStr = String((input as { old_string?: string }).old_string ?? "");
         const newStr = String(
@@ -188,15 +198,30 @@ export function normalizeClaudeCodeHook(rawInput: unknown): NormalizedEvent[] {
       ];
     }
     case "Stop": {
-      return [
-        {
+      const events: NormalizedEvent[] = [];
+      const assistantText =
+        typeof raw.last_assistant_message === "string"
+          ? raw.last_assistant_message
+          : typeof raw.text === "string"
+          ? raw.text
+          : "";
+      if (assistantText) {
+        events.push({
           ...base,
-          type: "TASK_COMPLETED",
-          summary: "agent run completed",
-          payload: { status: "completed" },
-          dedupeKey: hashDedupe("done", externalSessionId, String(ts)),
-        },
-      ];
+          type: "AGENT_RESPONSE",
+          summary: summarize(assistantText),
+          payload: { text: assistantText },
+          dedupeKey: hashDedupe("ar", externalSessionId, String(assistantText.length), String(ts)),
+        });
+      }
+      events.push({
+        ...base,
+        type: "TASK_COMPLETED",
+        summary: "agent run completed",
+        payload: { status: "completed" },
+        dedupeKey: hashDedupe("done", externalSessionId, String(ts)),
+      });
+      return events;
     }
     case "StopFailure": {
       return [

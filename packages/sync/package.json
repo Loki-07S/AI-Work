@@ -16,7 +16,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@aiwork/db": "workspace:*"
+    "@aiwork/db": "workspace:*",
+    "@aiwork/redact": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^20.17.0",

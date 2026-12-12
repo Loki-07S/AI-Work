@@ -229,6 +229,21 @@ export function normalizeCursorHook(rawInput: unknown): NormalizedEvent[] {
             : hashDedupe("tc-end", externalSessionId, generationId, tool),
         },
       ];
+      // Derive FILE_READ from postToolUse Read calls so beforeReadFile hook can stay opt-in
+      if (tool === "Read" && raw.tool_input && typeof raw.tool_input === "object") {
+        const ti = raw.tool_input as { path?: string; file_path?: string };
+        const readPath = cleanFilePath(ti.path ?? ti.file_path);
+        if (readPath && readPath !== "(unknown)") {
+          events.push({
+            ...base,
+            type: "FILE_READ",
+            summary: `read ${readPath}`,
+            payload: { path: readPath, contentTruncated: outputTruncated, truncated: false },
+            dedupeKey: hashDedupe("fr", externalSessionId, generationId, readPath),
+            isDerived: true,
+          });
+        }
+      }
       // Shell also fires afterShellExecution — skip COMMAND duplicate from postToolUse
       if (tool === "Shell" && raw.tool_input && typeof raw.tool_input === "object") {
         const command = String((raw.tool_input as { command?: string }).command ?? "");
@@ -291,13 +306,36 @@ export function normalizeCursorHook(rawInput: unknown): NormalizedEvent[] {
       }
       return events;
     }
+    case "beforeMCPExecution":
+    case "afterMCPExecution": {
+      const toolName = String(raw.tool_name ?? raw.tool ?? "unknown");
+      const serverName = raw.server_name ? String(raw.server_name) : raw.server ? String(raw.server) : null;
+      const toolLabel = toolName.startsWith("MCP:") ? toolName : `MCP:${toolName}`;
+      const isStart = eventName === "beforeMCPExecution";
+      const toolUseId = raw.tool_use_id ? String(raw.tool_use_id) : raw.call_id ? String(raw.call_id) : null;
+      const output = typeof raw.result_json === "string" ? raw.result_json.slice(0, 2000) : typeof raw.output === "string" ? raw.output.slice(0, 2000) : null;
+      return [{
+        ...base,
+        type: "TOOL_CALL",
+        summary: summarize(isStart ? toolLabel : `${toolLabel} done`),
+        payload: {
+          tool: toolLabel,
+          server: serverName,
+          input: raw.arguments ?? raw.tool_input ?? raw.input ?? {},
+          outputTruncated: output,
+          durationMs: typeof raw.duration === "number" ? raw.duration : null,
+          toolUseId,
+          phase: isStart ? "start" : "end",
+        },
+        dedupeKey: hashDedupe(eventName, externalSessionId, generationId, toolLabel, toolUseId ?? String(ts)),
+      }];
+    }
+
     case "subagentStart":
     case "subagentStop":
     case "sessionStart":
     case "sessionEnd":
     case "beforeShellExecution":
-    case "beforeMCPExecution":
-    case "afterMCPExecution":
     case "preCompact":
     case "workspaceOpen":
       // Lifecycle / duplicate / policy hooks — record lightly as TOOL_CALL metadata or skip

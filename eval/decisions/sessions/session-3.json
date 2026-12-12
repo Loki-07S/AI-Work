@@ -1,0 +1,36 @@
+{
+  "id": "session-3",
+  "events": [
+    {
+      "id": "s3_e1",
+      "type": "USER_PROMPT",
+      "ts": 1700002000000,
+      "agent": "claude_code",
+      "summary": "Keep team decisions private until DECISIONS_VISIBLE_TO_TEAM is enabled",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s3_e2",
+      "type": "FILE_EDIT",
+      "ts": 1700002010000,
+      "agent": "claude_code",
+      "summary": "Added DECISIONS_VISIBLE_TO_TEAM env flag gating push, pull, and search",
+      "payload_json": "{\"path\":\"packages/sync/src/index.ts\"}"
+    },
+    {
+      "id": "s3_e3",
+      "type": "TEST",
+      "ts": 1700002020000,
+      "agent": "claude_code",
+      "summary": "sync gating tests passed",
+      "payload_json": "{\"passed\":true,\"exitCode\":0}"
+    }
+  ],
+  "expected_decisions": [
+    {
+      "kind": "decision",
+      "text": "Gate decision sync and search behind DECISIONS_VISIBLE_TO_TEAM env flag",
+      "expected_event_ids": ["s3_e1", "s3_e2"]
+    }
+  ]
+}
