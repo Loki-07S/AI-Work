@@ -6,10 +6,15 @@ import { gitHooksDir, gitNormalizedRemote, isGitRepo } from "./git.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-/** Resolve absolute path to the hook entry that Cursor will spawn */
-export function hookCommand(agent: "cursor" | "claude_code"): string {
+/** Resolve absolute path to the hook entry that agents will spawn */
+export function hookCommand(agent: "cursor" | "claude_code" | "antigravity"): string {
   const hookJs = path.resolve(__dirname, "hook.js");
-  const agentFlag = agent === "claude_code" ? " --agent=claude_code" : " --agent=cursor";
+  const agentFlag =
+    agent === "claude_code"
+      ? " --agent=claude_code"
+      : agent === "antigravity"
+        ? " --agent=antigravity"
+        : " --agent=cursor";
   // Use node explicitly for Windows compatibility
   return `node "${hookJs}"${agentFlag}`;
 }
@@ -36,9 +41,9 @@ const DROPPED_OR_OPTIN_CURSOR_HOOKS = ["afterAgentThought", "preToolUse", "befor
 
 export function initProject(
   projectRoot: string,
-  opts: { agent?: "cursor" | "claude_code" | "both"; includeReadHook?: boolean } = {}
+  opts: { agent?: "all" | "cursor" | "claude_code" | "antigravity" | "both"; includeReadHook?: boolean } = {}
 ): string[] {
-  const agent = opts.agent ?? "cursor";
+  const agent = opts.agent ?? "all";
   const gitRoots = findGitRoots(projectRoot);
   const primaryRemote = gitRoots[0] ? gitNormalizedRemote(gitRoots[0]) : null;
   ensureAiworkDir(projectRoot);
@@ -58,12 +63,17 @@ export function initProject(
     fs.writeFileSync(gi, `# AIWork local data\n${giEntry}\n`);
   }
 
-  if (agent === "cursor" || agent === "both") {
+  if (agent === "all" || agent === "cursor" || agent === "both") {
     installCursorHooks(projectRoot, opts.includeReadHook);
     installCursorMcp(projectRoot);
   }
-  if (agent === "claude_code" || agent === "both") {
+  if (agent === "all" || agent === "claude_code" || agent === "both") {
     installClaudeHooks(projectRoot);
+    installClaudeMcp(projectRoot);
+  }
+  if (agent === "all" || agent === "antigravity") {
+    installAntigravityHooks(projectRoot);
+    installAntigravityMcp(projectRoot);
   }
   for (const gitRoot of gitRoots) {
     installGitPostCommitHook(projectRoot, gitRoot);
@@ -130,10 +140,8 @@ function mcpServerPath(): string {
   return path.resolve(__dirname, "..", "..", "mcp", "dist", "server.js");
 }
 
-function installCursorMcp(projectRoot: string): void {
-  const cursorDir = path.join(projectRoot, ".cursor");
-  fs.mkdirSync(cursorDir, { recursive: true });
-  const mcpPath = path.join(cursorDir, "mcp.json");
+function installMcpConfigFile(mcpPath: string, projectRoot: string): void {
+  fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
   let existing: { mcpServers?: Record<string, unknown> } = { mcpServers: {} };
   if (fs.existsSync(mcpPath)) {
     try {
@@ -151,6 +159,45 @@ function installCursorMcp(projectRoot: string): void {
     },
   };
   fs.writeFileSync(mcpPath, JSON.stringify(existing, null, 2) + "\n");
+}
+
+function installCursorMcp(projectRoot: string): void {
+  installMcpConfigFile(path.join(projectRoot, ".cursor", "mcp.json"), projectRoot);
+}
+
+function installClaudeMcp(projectRoot: string): void {
+  installMcpConfigFile(path.join(projectRoot, ".mcp.json"), projectRoot);
+}
+
+function installAntigravityMcp(projectRoot: string): void {
+  installMcpConfigFile(path.join(projectRoot, ".agents", "mcp_config.json"), projectRoot);
+}
+
+function installAntigravityHooks(projectRoot: string): void {
+  const agentsDir = path.join(projectRoot, ".agents");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  const hooksPath = path.join(agentsDir, "hooks.json");
+  const cmd = hookCommand("antigravity");
+
+  let existing: Record<string, unknown> = {};
+  if (fs.existsSync(hooksPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch {
+      fs.copyFileSync(hooksPath, hooksPath + ".bak");
+    }
+  }
+
+  existing.aiwork = {
+    PreInvocation: [{ type: "command", command: cmd }],
+    PostToolUse: [{ matcher: "*", hooks: [{ type: "command", command: cmd }] }],
+    Stop: [{ type: "command", command: cmd }],
+  };
+
+  fs.writeFileSync(hooksPath, JSON.stringify(existing, null, 2) + "\n");
 }
 
 function installCursorHooks(projectRoot: string, includeReadHook = false): void {

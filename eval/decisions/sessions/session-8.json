@@ -1,0 +1,39 @@
+{
+  "id": "session-8",
+  "scenario": "incomplete_ambiguous_rationale",
+  "events": [
+    {
+      "id": "s8_e1",
+      "type": "USER_PROMPT",
+      "ts": 1700008000000,
+      "agent": "cursor",
+      "summary": "Look into caching the dashboard query",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s8_e2",
+      "type": "FILE_READ",
+      "ts": 1700008010000,
+      "agent": "cursor",
+      "summary": "read src/api/dashboard.ts",
+      "payload_json": "{\"path\":\"src/api/dashboard.ts\"}"
+    },
+    {
+      "id": "s8_e3",
+      "type": "FILE_EDIT",
+      "ts": 1700008020000,
+      "agent": "cursor",
+      "summary": "Added TTL constant in src/api/dashboard.ts",
+      "payload_json": "{\"path\":\"src/api/dashboard.ts\"}"
+    }
+  ],
+  "expected_decisions": [
+    {
+      "kind": "decision",
+      "category": "implementation",
+      "text": "Added TTL constant for dashboard query caching in src/api/dashboard.ts",
+      "expected_event_ids": ["s8_e1", "s8_e3"],
+      "expected_verdict": "partial"
+    }
+  ]
+}

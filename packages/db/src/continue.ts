@@ -1,7 +1,7 @@
 import { newId, nowMs } from "@aiwork/core";
 import { redactText } from "@aiwork/redact";
 import type { SqliteDb } from "./sqlite.js";
-import { getMeta, resolveTaskId, setActiveTaskId, setMeta } from "./queries.js";
+import { getActiveTaskId, getMeta, resolveTaskId, setActiveTaskId, setMeta } from "./queries.js";
 import { isDecisionsVisibleToTeam, listDecisionsForTask } from "./decisions.js";
 
 export const PIN_EXPIRY_MS = 8 * 60 * 60 * 1000;
@@ -228,6 +228,15 @@ export function buildResumeBrief(
     if (files.size > 0) {
       lines.push(`Files touched: ${[...files].slice(0, 15).join(", ")}`);
     }
+    const latestPromptEv = [...events].reverse().find((e) => e.type === "USER_PROMPT");
+    if (latestPromptEv) {
+      const p = parseJsonObj(latestPromptEv.payload_json);
+      const rawText = typeof p.text === "string" ? p.text.trim() : "";
+      if (rawText) {
+        const bounded = rawText.length > 1500 ? `${rawText.slice(0, 1500)}…` : rawText;
+        lines.push(`Latest user prompt: ${bounded}`);
+      }
+    }
     const highSignal = events
       .filter((e) =>
         ["USER_PROMPT", "FILE_EDIT", "TEST", "COMMAND", "ERROR", "CHECKPOINT", "DECISION", "TASK_ATTACHED", "TASK_MERGED"].includes(
@@ -268,14 +277,18 @@ function extractMcpToolCallInfo(
         ? p.server_name
         : null;
 
-  // Match Cursor's MCP:<tool>, mcp__aiwork__continue_task, or raw continue_task
-  const normalizedTool = tool.replace(/^MCP:/i, "").replace(/^mcp__[^_]+__/, "");
+  // Match Cursor's MCP:<tool>, Claude's mcp__aiwork__continue_task, Antigravity's mcp_aiwork_continue_task, or raw continue_task
+  const normalizedTool = tool
+    .replace(/^MCP:/i, "")
+    .replace(/^mcp__[^_]+__/, "")
+    .replace(/^mcp_[^_]+_/, "");
   if (normalizedTool !== "continue_task") {
     return { isContinueCall: false, serverName, targetTaskId: null, toolUseId: null };
   }
-  // If tool name includes server prefix like mcp__other__continue_task, extract server
-  const mcpPrefixMatch = tool.match(/^mcp__([^_]+)__/);
-  const effectiveServer = serverName ?? (mcpPrefixMatch ? mcpPrefixMatch[1] : null);
+  // If tool name includes server prefix, extract server
+  const mcpDoubleMatch = tool.match(/^mcp__([^_]+)__/);
+  const mcpSingleMatch = tool.match(/^mcp_([^_]+)_/);
+  const effectiveServer = serverName ?? mcpDoubleMatch?.[1] ?? mcpSingleMatch?.[1] ?? null;
 
   const input = (p.input && typeof p.input === "object" ? p.input : p.arguments && typeof p.arguments === "object" ? p.arguments : {}) as Record<string, unknown>;
   const targetTaskId =
@@ -327,6 +340,10 @@ export function reattachRunToTask(
     client.sqlite
       .prepare(`UPDATE checkpoints SET task_id = ?, updated_at = ? WHERE agent_run_id = ?`)
       .run(targetTaskId, now, runId);
+
+    client.sqlite
+      .prepare(`UPDATE tasks SET updated_at = ? WHERE id = ?`)
+      .run(now, targetTaskId);
 
     client.sqlite
       .prepare(
@@ -567,6 +584,12 @@ export function reconcileContinueRequests(
          WHERE id = ?`
       )
       .run(match.runId, res.fromTaskId, match.conversationId, req.id);
+    // Auto-clear workspace pin once the MCP caller's chat is bound to target_task_id,
+    // so the same chat continues in target_task_id while brand-new chats start new tasks.
+    if (getActiveTaskId(client) === req.target_task_id) {
+      setActiveTaskId(client, null);
+      client.sqlite.prepare(`DELETE FROM project_meta WHERE key IN ('active_task_pin_expires_at', 'pinned_remote_task_id')`).run();
+    }
     attached++;
   }
 

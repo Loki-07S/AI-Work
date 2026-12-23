@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { can, type Role } from "@aiwork/authz";
 import {
+  agentLabel,
   displayEventLabel,
   formatExactDateTime,
   formatRelativeTime,
@@ -86,8 +87,8 @@ export default function TeamHomePage() {
     setError(null);
     try {
       const [meRes, teamRes] = await Promise.all([
-        fetch("/api/auth/me", { credentials: "include" }),
-        fetch("/api/team", { credentials: "include" }),
+        fetch("/api/auth/me", { credentials: "include", cache: "no-store" }),
+        fetch("/api/team", { credentials: "include", cache: "no-store" }),
       ]);
       if (meRes.status === 401 || teamRes.status === 401) {
         window.location.href = "/login";
@@ -235,7 +236,7 @@ export default function TeamHomePage() {
                           <b>{ev.author_label}</b> on <b>{ev.task_title}</b>
                         </div>
                         <div className="m" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {ev.project_name} · {ev.agent === "claude_code" ? "Claude Code" : "Cursor"}
+                          {ev.project_name} · {agentLabel(ev.agent)}
                           {ev.summary ? ` — ${ev.summary}` : ""}
                         </div>
                       </div>

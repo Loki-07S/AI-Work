@@ -16,6 +16,8 @@ const syncPushSchema = z.object({
   events: z.array(z.record(z.unknown())).default([]),
   checkpoints: z.array(z.record(z.unknown())).default([]),
   decisions: z.array(z.record(z.unknown())).default([]),
+  taskSummaries: z.array(z.record(z.unknown())).default([]),
+  intelligenceStatus: z.array(z.record(z.unknown())).default([]),
 });
 
 export async function POST(req: NextRequest) {

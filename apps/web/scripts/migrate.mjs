@@ -154,7 +154,14 @@ try {
     await tx`ALTER TABLE checkpoints ADD COLUMN IF NOT EXISTS trigger TEXT`;
     await tx`ALTER TABLE checkpoints ADD COLUMN IF NOT EXISTS stats_json TEXT`;
     await tx`ALTER TABLE checkpoints ADD COLUMN IF NOT EXISTS skipped_json TEXT`;
-    await tx`CREATE TABLE IF NOT EXISTS task_summaries (task_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, events_hash TEXT NOT NULL, summary_text TEXT NOT NULL, cited_event_ids_json TEXT NOT NULL, model TEXT, created_at BIGINT NOT NULL)`;
+    await tx`CREATE TABLE IF NOT EXISTS task_summaries (task_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, project_id TEXT, events_hash TEXT NOT NULL, summary_text TEXT NOT NULL, cited_event_ids_json TEXT NOT NULL, model TEXT, prompt_version TEXT, next_steps_json TEXT, outcome_status TEXT, created_at BIGINT NOT NULL, updated_at BIGINT)`;
+    await tx`ALTER TABLE task_summaries ADD COLUMN IF NOT EXISTS org_id TEXT`;
+    await tx`ALTER TABLE task_summaries ADD COLUMN IF NOT EXISTS project_id TEXT`;
+    await tx`ALTER TABLE task_summaries ADD COLUMN IF NOT EXISTS prompt_version TEXT`;
+    await tx`ALTER TABLE task_summaries ADD COLUMN IF NOT EXISTS next_steps_json TEXT`;
+    await tx`ALTER TABLE task_summaries ADD COLUMN IF NOT EXISTS outcome_status TEXT`;
+    await tx`ALTER TABLE task_summaries ADD COLUMN IF NOT EXISTS updated_at BIGINT`;
+
     await tx`CREATE TABLE IF NOT EXISTS decisions (
       id TEXT PRIMARY KEY,
       org_id TEXT NOT NULL,
@@ -170,10 +177,70 @@ try {
       evidence_json TEXT,
       author_user_id TEXT,
       task_events_hash TEXT,
+      category TEXT,
+      rationale TEXT,
+      rationale_type TEXT,
+      review_status TEXT NOT NULL DEFAULT 'unreviewed',
+      prompt_version TEXT,
+      superseded_by TEXT,
+      superseded_at BIGINT,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
     )`;
+    await tx`ALTER TABLE decisions ADD COLUMN IF NOT EXISTS verdict TEXT NOT NULL DEFAULT 'pending'`;
+    await tx`ALTER TABLE decisions ADD COLUMN IF NOT EXISTS category TEXT`;
+    await tx`ALTER TABLE decisions ADD COLUMN IF NOT EXISTS rationale TEXT`;
+    await tx`ALTER TABLE decisions ADD COLUMN IF NOT EXISTS rationale_type TEXT`;
+    await tx`ALTER TABLE decisions ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unreviewed'`;
+    await tx`ALTER TABLE decisions ADD COLUMN IF NOT EXISTS prompt_version TEXT`;
+    await tx`ALTER TABLE decisions ADD COLUMN IF NOT EXISTS superseded_by TEXT`;
+    await tx`ALTER TABLE decisions ADD COLUMN IF NOT EXISTS superseded_at BIGINT`;
     await tx`CREATE INDEX IF NOT EXISTS decisions_org_task_idx ON decisions(org_id, task_id)`;
+    await tx`CREATE INDEX IF NOT EXISTS decisions_superseded_idx ON decisions(org_id, superseded_by) WHERE superseded_by IS NOT NULL`;
+
+    await tx`CREATE TABLE IF NOT EXISTS intelligence_jobs (
+      id TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      job_type TEXT NOT NULL,
+      events_hash TEXT NOT NULL,
+      dedupe_key TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 4,
+      debounce_until BIGINT NOT NULL,
+      next_run_at BIGINT NOT NULL,
+      model TEXT,
+      provider TEXT,
+      prompt_version TEXT,
+      tokens_used INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      lease_owner TEXT,
+      lease_expires_at BIGINT,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      completed_at BIGINT
+    )`;
+    await tx`CREATE UNIQUE INDEX IF NOT EXISTS intelligence_jobs_dedupe_uniq ON intelligence_jobs(org_id, task_id, job_type, events_hash)`;
+    await tx`CREATE INDEX IF NOT EXISTS intelligence_jobs_org_next_idx ON intelligence_jobs(org_id, status, next_run_at, debounce_until)`;
+
+    await tx`CREATE TABLE IF NOT EXISTS task_intelligence_status (
+      task_id TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'idle',
+      last_events_hash TEXT,
+      last_processed_event_ts BIGINT,
+      last_processed_event_id TEXT,
+      last_model TEXT,
+      last_prompt_version TEXT,
+      last_updated_at BIGINT,
+      last_error TEXT,
+      pending_jobs_count INTEGER NOT NULL DEFAULT 0,
+      updated_at BIGINT NOT NULL
+    )`;
+    await tx`CREATE INDEX IF NOT EXISTS task_intelligence_status_org_proj_idx ON task_intelligence_status(org_id, project_id)`;
 
     // 7. Backfill org_members -> memberships
     const hasOrgMembers = await tx`
@@ -324,7 +391,7 @@ try {
     await tx`CREATE INDEX IF NOT EXISTS events_search_tsv_idx ON events USING GIN (search_tsv)`;
     await tx`CREATE INDEX IF NOT EXISTS checkpoints_org_idx ON checkpoints(org_id)`;
 
-    for (const tbl of ["projects", "project_remotes", "tasks", "agent_runs", "events", "checkpoints", "devices", "decisions"]) {
+    for (const tbl of ["projects", "project_remotes", "tasks", "agent_runs", "events", "checkpoints", "devices", "decisions", "task_summaries", "intelligence_jobs", "task_intelligence_status"]) {
       await tx.unsafe(`ALTER TABLE ${tbl} ENABLE ROW LEVEL SECURITY`);
       await tx.unsafe(`ALTER TABLE ${tbl} FORCE ROW LEVEL SECURITY`);
       await tx.unsafe(`DROP POLICY IF EXISTS tenant_isolation ON ${tbl}`);

@@ -109,14 +109,14 @@ export type SpoolEnvelope = {
   id: string;
   ts: number;
   seq: number;
-  agent: "cursor" | "claude_code";
+  agent: "cursor" | "claude_code" | "antigravity";
   cwd: string;
   lightRedactions?: number;
   raw: unknown;
 };
 
 export function writeSpoolEvent(
-  agent: "cursor" | "claude_code",
+  agent: "cursor" | "claude_code" | "antigravity",
   cwd: string,
   raw: unknown,
   spoolRoot = getSpoolRootDir()

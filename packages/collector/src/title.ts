@@ -42,6 +42,7 @@ export type GenerateTaskTitleOptions = {
   geminiApiKey?: string;
   model?: string;
   fetchImpl?: typeof fetch;
+  force?: boolean;
 };
 
 export type GenerateTaskTitleResult = {
@@ -101,7 +102,7 @@ export async function generateTaskTitle(
       .get(taskId) as { id: string; titleSource: string } | undefined;
 
     if (!row) return { updated: false, reason: "not_found" };
-    if (row.titleSource === "manual" || row.titleSource === "ai") {
+    if (!opts.force && (row.titleSource === "manual" || row.titleSource === "ai")) {
       return { updated: false, reason: `already_${row.titleSource}` };
     }
 
@@ -136,6 +137,7 @@ export async function generateTaskTitle(
           "x-api-key": anthropicKey,
           "anthropic-version": "2023-06-01",
         },
+        signal: AbortSignal.timeout(15000),
         body: JSON.stringify({
           model,
           max_tokens: 40,
@@ -165,6 +167,7 @@ export async function generateTaskTitle(
         const res: any = await fetchFn(url, {
           method: "POST",
           headers: { "content-type": "application/json" },
+          signal: AbortSignal.timeout(15000),
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: TITLE_SYSTEM_PROMPT }] },
             contents: [{ role: "user", parts: [{ text: userContent }] }],

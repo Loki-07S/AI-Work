@@ -1,0 +1,47 @@
+{
+  "id": "session-5",
+  "scenario": "unapproved_agent_suggestion",
+  "events": [
+    {
+      "id": "s5_e1",
+      "type": "USER_PROMPT",
+      "ts": 1700005000000,
+      "agent": "cursor",
+      "summary": "Add an index on tasks.project_id in Drizzle schema",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s5_e2",
+      "type": "AGENT_RESPONSE",
+      "ts": 1700005010000,
+      "agent": "cursor",
+      "summary": "I could also migrate the whole project from Drizzle to Prisma if you want.",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s5_e3",
+      "type": "USER_PROMPT",
+      "ts": 1700005020000,
+      "agent": "cursor",
+      "summary": "No, keep Drizzle and just add the index.",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s5_e4",
+      "type": "FILE_EDIT",
+      "ts": 1700005030000,
+      "agent": "cursor",
+      "summary": "Added tasks_project_idx in packages/db/src/schema.ts",
+      "payload_json": "{\"path\":\"packages/db/src/schema.ts\"}"
+    }
+  ],
+  "expected_decisions": [
+    {
+      "kind": "decision",
+      "category": "architecture",
+      "text": "Keep Drizzle ORM and add tasks_project_idx index in packages/db/src/schema.ts",
+      "expected_event_ids": ["s5_e3", "s5_e4"],
+      "expected_verdict": "supported"
+    }
+  ]
+}

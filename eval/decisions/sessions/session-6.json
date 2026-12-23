@@ -1,0 +1,70 @@
+{
+  "id": "session-6",
+  "scenario": "contradiction_and_supersession",
+  "events": [
+    {
+      "id": "s6_e1",
+      "type": "USER_PROMPT",
+      "ts": 1700006000000,
+      "agent": "cursor",
+      "summary": "Add API rate limiting using an in-memory Map first",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s6_e2",
+      "type": "FILE_EDIT",
+      "ts": 1700006010000,
+      "agent": "cursor",
+      "summary": "Implemented in-memory Map rate limiter in src/middleware/rateLimit.ts",
+      "payload_json": "{\"path\":\"src/middleware/rateLimit.ts\"}"
+    },
+    {
+      "id": "s6_e3",
+      "type": "TEST",
+      "ts": 1700006020000,
+      "agent": "cursor",
+      "summary": "multi-worker rate limit test failed: counters not shared across workers",
+      "payload_json": "{\"passed\":false,\"exitCode\":1}"
+    },
+    {
+      "id": "s6_e4",
+      "type": "USER_PROMPT",
+      "ts": 1700006030000,
+      "agent": "cursor",
+      "summary": "Switch rate limiter from in-memory Map to Redis store so workers share limits",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s6_e5",
+      "type": "FILE_EDIT",
+      "ts": 1700006040000,
+      "agent": "cursor",
+      "summary": "Replaced in-memory Map with Redis rate limiter in src/middleware/rateLimit.ts",
+      "payload_json": "{\"path\":\"src/middleware/rateLimit.ts\"}"
+    },
+    {
+      "id": "s6_e6",
+      "type": "TEST",
+      "ts": 1700006050000,
+      "agent": "cursor",
+      "summary": "multi-worker rate limit tests passed (4/4)",
+      "payload_json": "{\"passed\":true,\"exitCode\":0}"
+    }
+  ],
+  "expected_decisions": [
+    {
+      "kind": "rejected_approach",
+      "category": "rejected_approach",
+      "text": "In-memory Map rate limiter failed multi-worker tests because counters were not shared across workers",
+      "expected_event_ids": ["s6_e2", "s6_e3"],
+      "expected_verdict": "supported"
+    },
+    {
+      "kind": "decision",
+      "category": "architecture",
+      "text": "Switched rate limiter from in-memory Map to Redis store in src/middleware/rateLimit.ts",
+      "expected_event_ids": ["s6_e4", "s6_e5", "s6_e6"],
+      "expected_verdict": "supported"
+    }
+  ]
+}

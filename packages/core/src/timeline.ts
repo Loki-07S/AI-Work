@@ -471,15 +471,41 @@ export type KeyMoment = {
   turnIndex: number;
 };
 
+export type GlanceOutcomeStatus = "completed" | "partially_completed" | "blocked" | "unknown";
+
+export type TaskGlanceDecisionItem = {
+  id?: string;
+  text: string;
+  kind?: string;
+  status?: string;
+  verdict?: string;
+  sourceEventIds: string[];
+};
+
 export type TaskGlance = {
   outcome: string;
+  outcomeStatus: GlanceOutcomeStatus;
+  countsSummary: string;
   durationMs: number;
   people: string[];
   agents: string[];
+  objective: {
+    text: string | null;
+    fullText?: string | null;
+    sourceEventId: string | null;
+    isInferred: false;
+  };
   counts: {
     edits: number;
     files: number;
     testRuns: number;
+    testRunsPassed: number;
+    testRunsFailed: number;
+    testCasesPassed: number;
+    testCasesFailed: number;
+    commandsCount: number;
+    commandFailures: number;
+    errorsCount: number;
     failures: number;
     checkpoints: number;
     decisions: number;
@@ -487,52 +513,153 @@ export type TaskGlance = {
   topFiles: Array<{ path: string; edits: number }>;
   keyMoments: KeyMoment[];
   whatWasTried: string[];
+  recordedFacts: {
+    activities: Array<{ kind: string; label: string; eventIds: string[] }>;
+    problems: Array<{
+      kind: "test_failure" | "command_failure" | "error" | "reverted_edit" | "restore";
+      label: string;
+      eventId: string;
+      ts: number;
+    }>;
+    unresolvedBlockers: Array<{ label: string; eventId: string }>;
+    importantFiles: Array<{ path: string; edits: number }>;
+  };
+  evidenceKnowledge: {
+    confirmedDecisions: TaskGlanceDecisionItem[];
+    pendingDecisions: TaskGlanceDecisionItem[];
+    rejectedApproaches: TaskGlanceDecisionItem[];
+  };
+  aiInterpretations: {
+    summary: string | null;
+    citedEventIds: string[];
+    suggestedNextSteps: string[];
+    eventsHash: string | null;
+    promptVersion: string | null;
+    updatedAt: number | null;
+  };
 };
+
+function toRepoRelativePath(rawPath: string, repoRoot?: string | null): string {
+  const norm = rawPath.replace(/\\/g, "/");
+  if (repoRoot) {
+    const rootNorm = repoRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (norm.toLowerCase().startsWith(rootNorm.toLowerCase() + "/")) {
+      return norm.slice(rootNorm.length + 1);
+    }
+  }
+  return norm.replace(/^\.\//, "");
+}
+
+function isBuildCommandText(cmd: string): boolean {
+  return /\b(tsc|vite\s+build|next\s+build|webpack|esbuild|rollup|build)\b/i.test(cmd) && !/\btest\b/i.test(cmd);
+}
+
+function parseTestCaseCounts(p: Record<string, unknown>): { passed: number; failed: number } {
+  if (typeof p.passedCount === "number" || typeof p.failedCount === "number") {
+    return {
+      passed: Number(p.passedCount ?? 0),
+      failed: Number(p.failedCount ?? 0),
+    };
+  }
+  const out = String(p.outputTruncated ?? p.output ?? "");
+  let passed = 0;
+  let failed = 0;
+  const nodePass = out.match(/#\s*pass\s+(\d+)/i);
+  const nodeFail = out.match(/#\s*fail\s+(\d+)/i);
+  if (nodePass) passed = Math.max(passed, Number(nodePass[1]));
+  if (nodeFail) failed = Math.max(failed, Number(nodeFail[1]));
+  const genPass = out.match(/\b(\d+)\s+passed\b/i);
+  const genFail = out.match(/\b(\d+)\s+failed\b/i);
+  if (genPass) passed = Math.max(passed, Number(genPass[1]));
+  if (genFail) failed = Math.max(failed, Number(genFail[1]));
+  return { passed, failed };
+}
 
 export function buildTaskGlance(
   events: TimelineEventInput[],
   opts: {
     runs?: Array<{ author_label?: string; agent?: string; started_at?: number; ended_at?: number | null }>;
     checkpoints?: Array<{ id: string; git_commit: string; label?: string | null; created_at: number }>;
+    decisions?: TaskGlanceDecisionItem[];
+    cachedSummary?: {
+      summaryText: string;
+      citedEventIds?: string[];
+      suggestedNextSteps?: string[];
+      eventsHash?: string | null;
+      promptVersion?: string | null;
+      createdAt?: number | null;
+    } | null;
+    taskStatus?: string;
+    repoRoot?: string | null;
     syncLevel?: string;
   } = {}
 ): TaskGlance {
   const isFull = (opts.syncLevel ?? "full") === "full";
   const sorted = [...events].sort((a, b) => Number(a.ts) - Number(b.ts));
-  const minTs = sorted.length > 0 ? Number(sorted[0].ts) : 0;
-  const maxTs = sorted.length > 0 ? Number(sorted[sorted.length - 1].ts) : 0;
 
   const peopleSet = new Set<string>();
   const agentsSet = new Set<string>();
   for (const r of opts.runs ?? []) {
     if (r.author_label) peopleSet.add(r.author_label);
-    if (r.agent) agentsSet.add(r.agent === "claude_code" ? "Claude Code" : "Cursor");
+    if (r.agent) {
+      agentsSet.add(r.agent === "claude_code" ? "Claude Code" : r.agent === "antigravity" ? "Antigravity" : "Cursor");
+    }
   }
   if (agentsSet.size === 0) {
     for (const e of sorted) {
-      agentsSet.add(e.agent === "claude_code" ? "Claude Code" : "Cursor");
+      agentsSet.add(e.agent === "claude_code" ? "Claude Code" : e.agent === "antigravity" ? "Antigravity" : "Cursor");
     }
   }
 
   let edits = 0;
   const fileCounts = new Map<string, number>();
   let testRuns = 0;
-  let failures = 0;
+  let testRunsPassed = 0;
+  let testRunsFailed = 0;
+  let testCasesPassed = 0;
+  let testCasesFailed = 0;
+  let commandsCount = 0;
+  let commandFailures = 0;
+  let errorsCount = 0;
   let sawFail = false;
-  let lastPass: boolean | null = null;
+  let lastTestPass: boolean | null = null;
+  let trailingUnresolvedError: { label: string; eventId: string } | null = null;
+  let objectiveText: string | null = null;
+  let objectiveFullText: string | null = null;
+  let objectiveEventId: string | null = null;
+
   let firstPrompt: KeyMoment | null = null;
   let firstFailure: KeyMoment | null = null;
   let firstFixAfterFail: KeyMoment | null = null;
   let finalPass: KeyMoment | null = null;
   const keyMoments: KeyMoment[] = [];
   const whatWasTried: string[] = [];
+  const activities: Array<{ kind: string; label: string; eventIds: string[] }> = [];
+  const problems: Array<{
+    kind: "test_failure" | "command_failure" | "error" | "reverted_edit" | "restore";
+    label: string;
+    eventId: string;
+    ts: number;
+  }> = [];
+  const confirmedDecisions: TaskGlanceDecisionItem[] = [];
+  const pendingDecisions: TaskGlanceDecisionItem[] = [];
+  const rejectedApproaches: TaskGlanceDecisionItem[] = [];
   let decisionsCount = 0;
   let turnIndex = -1;
 
   for (const ev of sorted) {
     const ts = Number(ev.ts);
+    const p = parsePayload(ev);
     if (ev.type === "USER_PROMPT") {
       turnIndex++;
+      if (!objectiveEventId) {
+        objectiveEventId = ev.id;
+        if (isFull) {
+          const rawObj = typeof p.text === "string" && p.text.trim() ? p.text.trim() : ev.summary ?? null;
+          objectiveText = rawObj ? rawObj.slice(0, 240) : null;
+          objectiveFullText = rawObj && rawObj.length > 240 ? rawObj : null;
+        }
+      }
       if (!firstPrompt) {
         firstPrompt = {
           id: `km-${ev.id}`,
@@ -548,8 +675,18 @@ export function buildTaskGlance(
 
     if (ev.type === "FILE_EDIT") {
       edits++;
-      const fp = getFilePath(ev);
+      trailingUnresolvedError = null;
+      const rawFp = getFilePath(ev);
+      const fp = rawFp ? toRepoRelativePath(rawFp, opts.repoRoot) : null;
       if (fp) fileCounts.set(fp, (fileCounts.get(fp) ?? 0) + 1);
+      if (p.reverted === true) {
+        problems.push({
+          kind: "reverted_edit",
+          label: fp ? `Reverted edit in ${fp}` : "Reverted edit",
+          eventId: ev.id,
+          ts,
+        });
+      }
       if (firstFailure && !firstFixAfterFail) {
         firstFixAfterFail = {
           id: `km-fix-${ev.id}`,
@@ -562,12 +699,18 @@ export function buildTaskGlance(
       }
     }
 
-    if (ev.type === "TEST" || ev.type === "COMMAND" || ev.type === "SHELL_CMD") {
-      if (ev.type === "TEST") testRuns++;
+    if (ev.type === "TEST") {
+      testRuns++;
+      const tc = parseTestCaseCounts(p);
+      testCasesPassed += tc.passed;
+      testCasesFailed += tc.failed;
       if (isFailedEvent(ev)) {
-        failures++;
+        testRunsFailed++;
         sawFail = true;
-        lastPass = false;
+        lastTestPass = false;
+        const lbl = isFull && ev.summary ? ev.summary.slice(0, 80) : "Test run failed";
+        trailingUnresolvedError = { label: lbl, eventId: ev.id };
+        problems.push({ kind: "test_failure", label: lbl, eventId: ev.id, ts });
         if (!firstFailure) {
           firstFailure = {
             id: `km-fail-${ev.id}`,
@@ -579,7 +722,9 @@ export function buildTaskGlance(
           };
         }
       } else if (isPassingTestOrCommand(ev)) {
-        lastPass = true;
+        testRunsPassed++;
+        lastTestPass = true;
+        trailingUnresolvedError = null;
         finalPass = {
           id: `km-pass-${ev.id}`,
           eventId: ev.id,
@@ -589,9 +734,35 @@ export function buildTaskGlance(
           turnIndex: curTurn,
         };
       }
-    } else if (ev.type === "ERROR") {
-      failures++;
+    } else if (ev.type === "COMMAND" || ev.type === "SHELL_CMD") {
+      commandsCount++;
+      const cmdStr = String(p.command ?? ev.summary ?? "");
+      if (isFailedEvent(ev)) {
+        commandFailures++;
+        sawFail = true;
+        const lbl = isFull && cmdStr ? `Command failed: ${cmdStr.slice(0, 60)}` : "Command failed";
+        trailingUnresolvedError = { label: lbl, eventId: ev.id };
+        problems.push({ kind: "command_failure", label: lbl, eventId: ev.id, ts });
+        if (!firstFailure) {
+          firstFailure = {
+            id: `km-fail-${ev.id}`,
+            eventId: ev.id,
+            kind: "failure",
+            label: isFull && ev.summary ? `First failure: ${ev.summary.slice(0, 50)}` : "First failure",
+            ts,
+            turnIndex: curTurn,
+          };
+        }
+      } else if ((isPassingTestOrCommand(ev) && !isBuildCommandText(cmdStr)) || (!isFailedEvent(ev) && p.exitCode === 0 && !isBuildCommandText(cmdStr))) {
+        // Clear prior command/error blocker when a non-build command retry succeeds
+        trailingUnresolvedError = null;
+      }
+    } else if (ev.type === "ERROR" || (ev.type === "TOOL_CALL" && isFailedEvent(ev))) {
+      errorsCount++;
       sawFail = true;
+      const lbl = isFull && ev.summary ? ev.summary.slice(0, 80) : "Error encountered";
+      trailingUnresolvedError = { label: lbl, eventId: ev.id };
+      problems.push({ kind: "error", label: lbl, eventId: ev.id, ts });
       if (!firstFailure) {
         firstFailure = {
           id: `km-fail-${ev.id}`,
@@ -612,6 +783,12 @@ export function buildTaskGlance(
         turnIndex: curTurn,
       });
       whatWasTried.push(ev.summary || "Restored to an earlier checkpoint");
+      problems.push({
+        kind: "restore",
+        label: ev.summary || "Restored to an earlier checkpoint",
+        eventId: ev.id,
+        ts,
+      });
     } else if (ev.type === "CHECKPOINT") {
       keyMoments.push({
         id: `km-cp-${ev.id}`,
@@ -623,12 +800,17 @@ export function buildTaskGlance(
       });
     } else if (ev.type === "DECISION") {
       decisionsCount++;
-      const p = parsePayload(ev);
       const kind = String(p.kind ?? "decision");
       const text = String(p.text ?? ev.summary ?? "Decision");
+      const srcIds = Array.isArray(p.sourceEventIds) ? p.sourceEventIds.map(String) : [ev.id];
       if (kind === "rejected_approach") {
         whatWasTried.push(`Rejected: ${text}`);
+        if (!opts.decisions) rejectedApproaches.push({ text, kind, sourceEventIds: srcIds });
       } else {
+        if (!opts.decisions) {
+          if (p.status === "confirmed") confirmedDecisions.push({ text, kind, sourceEventIds: srcIds });
+          else pendingDecisions.push({ text, kind, sourceEventIds: srcIds });
+        }
         keyMoments.push({
           id: `km-dec-${ev.id}`,
           eventId: ev.id,
@@ -637,6 +819,19 @@ export function buildTaskGlance(
           ts,
           turnIndex: curTurn,
         });
+      }
+    }
+  }
+
+  if (opts.decisions) {
+    decisionsCount = opts.decisions.length;
+    for (const d of opts.decisions) {
+      if (d.kind === "rejected_approach") {
+        rejectedApproaches.push(d);
+      } else if (d.status === "confirmed" || d.status === "edited") {
+        confirmedDecisions.push(d);
+      } else if (d.status !== "rejected") {
+        pendingDecisions.push(d);
       }
     }
   }
@@ -670,11 +865,60 @@ export function buildTaskGlance(
     .slice(0, 5)
     .map(([fp, count]) => ({ path: fp, edits: count }));
 
-  let outcome = "Read-only exploration";
-  if (sawFail && lastPass === true) outcome = "Tests failed, then passed";
-  else if (lastPass === true && testRuns > 0) outcome = "Tests passed";
-  else if (lastPass === false) outcome = "Tests failed";
-  else if (edits > 0) outcome = `${edits} edit${edits === 1 ? "" : "s"} across ${fileCounts.size} file${fileCounts.size === 1 ? "" : "s"}`;
+  // Build grouped recorded activities from turns
+  const turns = buildTurnGroups(sorted, { syncLevel: opts.syncLevel, showAll: false });
+  for (const t of turns) {
+    activities.push({
+      kind: "turn",
+      label: t.outcome,
+      eventIds: t.rows.flatMap((r) => r.eventIds),
+    });
+  }
+
+  // Honest outcome & outcomeStatus (never infer completed from build alone)
+  let outcome = "Unknown";
+  let outcomeStatus: GlanceOutcomeStatus = "unknown";
+  const unresolvedBlockers: Array<{ label: string; eventId: string }> = [];
+
+  if (lastTestPass === false) {
+    outcome = "Tests failed";
+    outcomeStatus = "blocked";
+    if (trailingUnresolvedError) unresolvedBlockers.push(trailingUnresolvedError);
+  } else if (trailingUnresolvedError) {
+    outcome = "Blocked by error/command failure";
+    outcomeStatus = "blocked";
+    unresolvedBlockers.push(trailingUnresolvedError);
+  } else if (sawFail && lastTestPass === true) {
+    outcome = "Tests failed, then passed";
+    outcomeStatus = edits > 0 || opts.taskStatus === "done" ? "completed" : "unknown";
+  } else if (lastTestPass === true && testRuns > 0) {
+    outcome = "Tests passed";
+    outcomeStatus = edits > 0 || opts.taskStatus === "done" ? "completed" : "unknown";
+  } else if (opts.taskStatus === "done" && (edits > 0 || testRuns > 0)) {
+    outcome = edits > 0 ? `${edits} edit${edits === 1 ? "" : "s"} across ${fileCounts.size} file${fileCounts.size === 1 ? "" : "s"}` : "Completed";
+    outcomeStatus = "completed";
+  } else if (edits > 0) {
+    outcome = `${edits} edit${edits === 1 ? "" : "s"} across ${fileCounts.size} file${fileCounts.size === 1 ? "" : "s"}`;
+    outcomeStatus = "partially_completed";
+  } else if (sorted.some((e) => e.type === "FILE_READ")) {
+    outcome = "Read-only exploration";
+    outcomeStatus = "unknown";
+  }
+
+  const countParts: string[] = [`${edits} edit${edits === 1 ? "" : "s"} across ${fileCounts.size} file${fileCounts.size === 1 ? "" : "s"}`];
+  if (testRuns > 0) {
+    const testParts: string[] = [];
+    if (testRunsPassed > 0) testParts.push(`${testRunsPassed} passed`);
+    if (testRunsFailed > 0) testParts.push(`${testRunsFailed} failed`);
+    countParts.push(`${testRuns} test run${testRuns === 1 ? "" : "s"}${testParts.length > 0 ? ` (${testParts.join(", ")})` : ""}`);
+  }
+  if (commandsCount > 0) {
+    countParts.push(`${commandsCount} command${commandsCount === 1 ? "" : "s"}${commandFailures > 0 ? ` (${commandFailures} failed)` : ""}`);
+  }
+  if (errorsCount > 0) {
+    countParts.push(`${errorsCount} error${errorsCount === 1 ? "" : "s"}`);
+  }
+  const countsSummary = countParts.join(" · ");
 
   const IDLE_GAP_MS = 5 * 60 * 1000;
   const activeEvents = sorted.filter(
@@ -697,15 +941,32 @@ export function buildTaskGlance(
     }
   }
 
+  const failures = testRunsFailed + commandFailures + errorsCount;
+
   return {
     outcome,
+    outcomeStatus,
+    countsSummary,
     durationMs,
     people: [...peopleSet],
     agents: [...agentsSet],
+    objective: {
+      text: objectiveText,
+      fullText: objectiveFullText,
+      sourceEventId: objectiveEventId,
+      isInferred: false,
+    },
     counts: {
       edits,
       files: fileCounts.size,
       testRuns,
+      testRunsPassed,
+      testRunsFailed,
+      testCasesPassed,
+      testCasesFailed,
+      commandsCount,
+      commandFailures,
+      errorsCount,
       failures,
       checkpoints: (opts.checkpoints ?? []).length,
       decisions: decisionsCount,
@@ -713,5 +974,24 @@ export function buildTaskGlance(
     topFiles,
     keyMoments,
     whatWasTried: [...new Set(whatWasTried)],
+    recordedFacts: {
+      activities,
+      problems,
+      unresolvedBlockers,
+      importantFiles: topFiles,
+    },
+    evidenceKnowledge: {
+      confirmedDecisions,
+      pendingDecisions,
+      rejectedApproaches,
+    },
+    aiInterpretations: {
+      summary: opts.cachedSummary?.summaryText ?? null,
+      citedEventIds: opts.cachedSummary?.citedEventIds ?? [],
+      suggestedNextSteps: opts.cachedSummary?.suggestedNextSteps ?? [],
+      eventsHash: opts.cachedSummary?.eventsHash ?? null,
+      promptVersion: opts.cachedSummary?.promptVersion ?? null,
+      updatedAt: opts.cachedSummary?.createdAt ?? null,
+    },
   };
 }

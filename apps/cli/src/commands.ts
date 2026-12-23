@@ -1,3 +1,4 @@
+import { getAttributionSummaryLines, getPendingStageRecoveryLine } from "./stage-cmds.js";
 import {
   createCheckpoint,
   ensureProject,
@@ -106,6 +107,13 @@ export function statusCmd(projectRoot: string): void {
     for (const t of tasks.slice(0, 10)) {
       const mark = t.id === active ? "*" : " ";
       console.log(` ${mark} [${t.status}] ${t.title} (${t.id.slice(0, 10)})`);
+    }
+    for (const line of getAttributionSummaryLines(client, projectId, projectRoot)) {
+      console.log(line);
+    }
+    const recoveryLine = getPendingStageRecoveryLine(client, projectId);
+    if (recoveryLine) {
+      console.log(recoveryLine);
     }
   });
 }
@@ -285,11 +293,18 @@ export function taskRenameCmd(projectRoot: string, taskId: string, title: string
   });
 }
 
-export async function titleGenCmd(projectRoot: string, taskId?: string): Promise<void> {
+export async function titleGenCmd(
+  projectRoot: string,
+  taskId?: string,
+  opts: { force?: boolean } = {}
+): Promise<void> {
   await withDbAsync(projectRoot, async (client, projectId) => {
     if (taskId) {
       const resolved = resolveTaskId(client, projectId, taskId) ?? taskId;
-      const res = await generateTaskTitle(client, resolved);
+      const res = await generateTaskTitle(client, resolved, { force: opts.force });
+      if (res.updated) {
+        client.sqlite.prepare(`UPDATE tasks SET is_remote = 0 WHERE id = ?`).run(resolved);
+      }
       console.log(`${resolved.slice(0, 10)}: ${res.updated ? `"${res.title}"` : `skipped (${res.reason})`}`);
       return;
     }
@@ -304,6 +319,9 @@ export async function titleGenCmd(projectRoot: string, taskId?: string): Promise
     }
     for (const t of pending) {
       const res = await generateTaskTitle(client, t.id);
+      if (res.updated) {
+        client.sqlite.prepare(`UPDATE tasks SET is_remote = 0 WHERE id = ?`).run(t.id);
+      }
       console.log(`${t.id.slice(0, 10)}: ${res.updated ? `"${res.title}"` : `skipped (${res.reason})`}`);
     }
   });
@@ -348,15 +366,33 @@ export function summaryCmd(projectRoot: string, taskId?: string): void {
       label: c.label,
       created_at: c.createdAt,
     }));
-    const glance = buildTaskGlance(evs, { checkpoints: cps, syncLevel: "full" });
+    const glance = buildTaskGlance(evs, {
+      checkpoints: cps,
+      taskStatus: task.status,
+      repoRoot: projectRoot,
+      syncLevel: "full",
+    });
     const mins = Math.round(glance.durationMs / 60_000);
 
     console.log(`Task: ${task.title} (${task.id.slice(0, 10)}) [${task.status}]`);
-    console.log(`Outcome: ${glance.outcome}`);
+    if (glance.objective.text) {
+      console.log(`Objective: ${glance.objective.text}`);
+    }
+    console.log(`Outcome: ${glance.outcome} (${glance.outcomeStatus})`);
     console.log(`Duration: ${mins} min | Agents: ${glance.agents.join(", ") || "—"}`);
-    console.log(
-      `Counts: ${glance.counts.edits} edit(s) across ${glance.counts.files} file(s), ${glance.counts.testRuns} test run(s), ${glance.counts.failures} failure(s), ${glance.counts.checkpoints} checkpoint(s), ${glance.counts.decisions} decision(s)`
-    );
+    console.log(`Counts: ${glance.countsSummary}`);
+    if (glance.recordedFacts.unresolvedBlockers.length > 0) {
+      console.log("Unresolved blockers:");
+      for (const b of glance.recordedFacts.unresolvedBlockers) {
+        console.log(`  - ${b.label} [${b.eventId}]`);
+      }
+    }
+    if (glance.recordedFacts.problems.length > 0) {
+      console.log("Problems encountered:");
+      for (const pr of glance.recordedFacts.problems.slice(0, 5)) {
+        console.log(`  - [${pr.kind}] ${pr.label}`);
+      }
+    }
     if (glance.topFiles.length > 0) {
       console.log("Top files:");
       for (const f of glance.topFiles) {
@@ -524,7 +560,7 @@ export function restoreCmd(
 export async function decideCmd(
   projectRoot: string,
   taskId?: string,
-  opts: { dryRun?: boolean } = {}
+  opts: { dryRun?: boolean; force?: boolean; allowRemote?: boolean } = {}
 ): Promise<void> {
   const caller = createDefaultLlmCaller();
   if (!caller) {
@@ -561,7 +597,11 @@ export async function decideCmd(
       return;
     }
 
-    const res = await extractDecisionsForTask(client, id, { force: true, caller });
+    const res = await extractDecisionsForTask(client, id, {
+      force: true,
+      allowRemote: Boolean(opts.allowRemote || taskId),
+      caller,
+    });
     if (res.skipped) {
       console.log(`Skipped extraction (${res.skipReason}).`);
       return;

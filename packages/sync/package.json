@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./sync-levels": {
+      "types": "./dist/sync-levels.d.ts",
+      "import": "./dist/sync-levels.js"
     }
   },
   "scripts": {

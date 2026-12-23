@@ -26,8 +26,14 @@ export function openSqlite(projectRoot: string): SqliteClient {
   const dbFile = dbPathForProject(projectRoot);
   const sqlite = new Database(dbFile);
   sqlite.pragma("journal_mode = WAL");
+  sqlite.pragma("busy_timeout = 5000");
   sqlite.pragma("foreign_keys = ON");
-  migrate(sqlite);
+  try {
+    migrate(sqlite);
+  } catch (err) {
+    sqlite.close();
+    throw err;
+  }
   const db = drizzle(sqlite, { schema });
   return { db, sqlite, dbFile };
 }
@@ -260,5 +266,89 @@ CREATE VIRTUAL TABLE tasks_fts USING fts5(
   ensureCols("sync_state", [
     ["paused", "INTEGER NOT NULL DEFAULT 0"],
     ["last_error", "TEXT"],
+  ]);
+
+  ensureCols("decisions", [
+    ["verdict", "TEXT NOT NULL DEFAULT 'pending'"],
+    ["category", "TEXT"],
+    ["rationale", "TEXT"],
+    ["rationale_type", "TEXT"],
+    ["review_status", "TEXT NOT NULL DEFAULT 'unreviewed'"],
+    ["prompt_version", "TEXT"],
+    ["superseded_by", "TEXT"],
+    ["superseded_at", "INTEGER"],
+  ]);
+  ensureCols("task_summaries", [
+    ["prompt_version", "TEXT"],
+    ["next_steps_json", "TEXT"],
+    ["outcome_status", "TEXT"],
+  ]);
+
+  sqlite.exec(`
+CREATE TABLE IF NOT EXISTS attribution_cache (
+  cache_key TEXT PRIMARY KEY,
+  result_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staging_sessions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'prepared',
+  files_json TEXT NOT NULL,
+  hunk_count INTEGER NOT NULL,
+  backup_path TEXT NOT NULL,
+  original_index_sha256 TEXT NOT NULL,
+  resulting_index_sha256 TEXT NOT NULL,
+  index_tree_hash TEXT NOT NULL,
+  committed_sha TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS intelligence_jobs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  job_type TEXT NOT NULL,
+  events_hash TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 4,
+  debounce_until INTEGER NOT NULL,
+  next_run_at INTEGER NOT NULL,
+  model TEXT,
+  provider TEXT,
+  prompt_version TEXT,
+  tokens_used INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  lease_owner TEXT,
+  lease_expires_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS intelligence_jobs_dedupe_uniq
+  ON intelligence_jobs(task_id, job_type, events_hash);
+CREATE INDEX IF NOT EXISTS intelligence_jobs_next_idx
+  ON intelligence_jobs(status, next_run_at, debounce_until);
+
+CREATE TABLE IF NOT EXISTS task_intelligence_status (
+  task_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'idle',
+  last_events_hash TEXT,
+  last_processed_event_ts INTEGER,
+  last_processed_event_id TEXT,
+  last_model TEXT,
+  last_prompt_version TEXT,
+  last_updated_at INTEGER,
+  last_error TEXT,
+  pending_jobs_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+  `);
+  ensureCols("intelligence_jobs", [
+    ["lease_owner", "TEXT"],
+    ["lease_expires_at", "INTEGER"],
   ]);
 }

@@ -1,0 +1,31 @@
+{
+  "id": "session-4",
+  "scenario": "implementation_details_negative",
+  "events": [
+    {
+      "id": "s4_e1",
+      "type": "USER_PROMPT",
+      "ts": 1700004000000,
+      "agent": "cursor",
+      "summary": "Fix typo in README and run prettier on src/utils.ts",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s4_e2",
+      "type": "FILE_EDIT",
+      "ts": 1700004010000,
+      "agent": "cursor",
+      "summary": "Fixed spelling of 'authentication' in README.md",
+      "payload_json": "{\"path\":\"README.md\"}"
+    },
+    {
+      "id": "s4_e3",
+      "type": "FILE_EDIT",
+      "ts": 1700004020000,
+      "agent": "cursor",
+      "summary": "Formatted src/utils.ts with prettier",
+      "payload_json": "{\"path\":\"src/utils.ts\"}"
+    }
+  ],
+  "expected_decisions": []
+}

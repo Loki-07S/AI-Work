@@ -47,20 +47,23 @@ for (const file of files) {
       kind: d.kind ?? "decision",
       text: d.text,
       sourceEventIds: d.expected_event_ids ?? [],
-      verdict: "supported",
+      verdict: d.expected_verdict ?? "supported",
     }));
   }
   const scored = scoreSession(session, predicted);
   results.push(scored);
   console.log(
-    `${file}: predicted=${scored.predictedCount} expected=${scored.expectedCount} tp=${scored.truePositives} faithful=${scored.faithfulCount}`
+    `${file}: predicted=${scored.predictedCount} expected=${scored.expectedCount} tp=${scored.truePositives} fp=${scored.falsePositives} faithful=${scored.faithfulCount}`
   );
 }
 
 const summary = scoreDataset(results);
 console.log("\n=== Decision Eval Summary ===");
-console.log(`Sessions:     ${summary.sessions}`);
-console.log(`Precision:    ${(summary.precision * 100).toFixed(1)}%`);
-console.log(`Faithfulness: ${(summary.faithfulness * 100).toFixed(1)}%`);
-console.log(`Recall:       ${(summary.recall * 100).toFixed(1)}%`);
-if (caller) console.log(`Tokens used:  ${totalTokens}`);
+console.log(`Sessions:             ${summary.sessions}`);
+console.log(`Precision:            ${(summary.precision * 100).toFixed(1)}%`);
+console.log(`Recall:               ${(summary.recall * 100).toFixed(1)}%`);
+console.log(`Citation validity:    ${(summary.citationValidity * 100).toFixed(1)}%`);
+console.log(`False-positive rate:  ${(summary.falsePositiveRate * 100).toFixed(1)}%`);
+console.log(`Verification acc:     ${(summary.verificationAccuracy * 100).toFixed(1)}%`);
+console.log(`Faithfulness:         ${(summary.faithfulness * 100).toFixed(1)}%`);
+if (caller) console.log(`Tokens used:          ${totalTokens}`);

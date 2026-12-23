@@ -130,10 +130,16 @@ export async function getTaskDetailService(
     source_event_ids_json: string;
     evidence_json: string | null;
     author_user_id: string | null;
+    category?: string | null;
+    rationale?: string | null;
+    rationale_type?: string | null;
+    review_status?: string | null;
+    prompt_version?: string | null;
+    superseded_by?: string | null;
+    superseded_at?: number | null;
   }>;
   const decisions = rawDecisions
     .filter((d) => {
-      if (d.status === "rejected") return false;
       if (!decisionsVisibleToTeam && d.author_user_id && d.author_user_id !== ctx.userId) {
         return false;
       }
@@ -157,10 +163,20 @@ export async function getTaskDetailService(
         verdict: d.verdict ?? "pending",
         sourceEventIds,
         evidence: d.evidence_json ?? null,
+        category: d.category ?? null,
+        rationale: d.rationale ?? null,
+        rationaleType: d.rationale_type ?? null,
+        reviewStatus: d.review_status ?? "unreviewed",
+        promptVersion: d.prompt_version ?? null,
+        supersededBy: d.superseded_by ?? null,
+        supersededAt: d.superseded_at != null ? Number(d.superseded_at) : null,
       };
     })
     .sort((a, b) => {
-      const rank = (s: string) => (s === "confirmed" ? 0 : s === "edited" ? 1 : 2);
+      const aSup = a.supersededBy ? 1 : 0;
+      const bSup = b.supersededBy ? 1 : 0;
+      if (aSup !== bSup) return aSup - bSup;
+      const rank = (s: string) => (s === "confirmed" ? 0 : s === "edited" ? 1 : s === "proposed" ? 2 : 3);
       const ra = rank(a.status);
       const rb = rank(b.status);
       if (ra !== rb) return ra - rb;
@@ -178,6 +194,9 @@ export async function getTaskDetailService(
     contributors: res.contributors,
     decisions,
     glance,
+    intelligenceStatus: res.intelligenceStatus ?? null,
+    intelligenceJobs: res.intelligenceJobs ?? [],
+    persistedSummary: res.persistedSummary ?? null,
   };
 }
 
@@ -293,6 +312,7 @@ export async function mergeTasksService(
       await tx`UPDATE agent_runs SET task_id = ${targetTaskId}, updated_at = ${ts} WHERE task_id = ${sourceTaskId} AND org_id = ${ctx.orgId}`;
       await tx`UPDATE events SET task_id = ${targetTaskId}, updated_at = ${ts} WHERE task_id = ${sourceTaskId} AND org_id = ${ctx.orgId}`;
       await tx`UPDATE checkpoints SET task_id = ${targetTaskId}, updated_at = ${ts} WHERE task_id = ${sourceTaskId} AND org_id = ${ctx.orgId}`;
+      await tx`UPDATE decisions SET task_id = ${targetTaskId}, updated_at = ${ts} WHERE task_id = ${sourceTaskId} AND org_id = ${ctx.orgId}`;
       await tx`UPDATE tasks SET status = 'merged', updated_at = ${ts} WHERE id = ${sourceTaskId} AND org_id = ${ctx.orgId}`;
       await tx`UPDATE tasks SET updated_at = ${ts} WHERE id = ${targetTaskId} AND org_id = ${ctx.orgId}`;
 

@@ -115,6 +115,8 @@ export type SyncPushPayload = {
   events: unknown[];
   checkpoints: unknown[];
   decisions?: unknown[];
+  taskSummaries?: unknown[];
+  intelligenceStatus?: unknown[];
   since: number | null;
 };
 
@@ -132,14 +134,23 @@ export async function pushToCloud(
   status?: number;
   error?: string;
 }> {
-  const res: any = await fetch(`${apiBaseUrl.replace(/\/$/, "")}/api/sync/push`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
+  let res: any;
+  try {
+    res = await fetch(`${apiBaseUrl.replace(/\/$/, "")}/api/sync/push`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      accepted: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
   if (!res.ok) {
     return { ok: false, accepted: 0, status: res.status, error: `${res.status} ${await res.text()}` };
   }
@@ -331,6 +342,57 @@ export function buildPushPayload(client: SqliteDb, projectId: string, since: num
     (d) => redactDeep(d).value
   );
 
+  const rawSummaries = client.sqlite
+    .prepare(
+      `SELECT ts.* FROM task_summaries ts
+       JOIN tasks t ON t.id = ts.task_id
+       WHERE t.project_id = ? AND t.is_private = 0${since != null ? " AND ts.created_at > ?" : ""}`
+    )
+    .all(...params) as Array<Record<string, unknown>>;
+
+  const taskSummaries = rawSummaries.map((s) => {
+    const clean = redactDeep(s).value as Record<string, unknown>;
+    return {
+      task_id: clean.task_id,
+      project_id: project.id,
+      events_hash: clean.events_hash,
+      summary_text: level === "full" ? clean.summary_text : "",
+      cited_event_ids_json: level === "full" ? clean.cited_event_ids_json : "[]",
+      model: clean.model ?? null,
+      prompt_version: clean.prompt_version ?? null,
+      next_steps_json: level === "full" ? (clean.next_steps_json ?? null) : null,
+      outcome_status: clean.outcome_status ?? null,
+      created_at: clean.created_at,
+      updated_at: clean.updated_at ?? clean.created_at,
+    };
+  });
+
+  const rawIntelStatus = client.sqlite
+    .prepare(
+      `SELECT tis.* FROM task_intelligence_status tis
+       JOIN tasks t ON t.id = tis.task_id
+       WHERE tis.project_id = ? AND t.is_private = 0${since != null ? " AND tis.updated_at > ?" : ""}`
+    )
+    .all(...params) as Array<Record<string, unknown>>;
+
+  const intelligenceStatus = rawIntelStatus.map((row) => {
+    const clean = redactDeep(row).value as Record<string, unknown>;
+    return {
+      task_id: clean.task_id,
+      project_id: clean.project_id,
+      status: clean.status,
+      last_events_hash: clean.last_events_hash ?? null,
+      last_processed_event_ts: clean.last_processed_event_ts ?? null,
+      last_processed_event_id: clean.last_processed_event_id ?? null,
+      last_model: clean.last_model ?? null,
+      last_prompt_version: clean.last_prompt_version ?? null,
+      last_updated_at: clean.last_updated_at ?? null,
+      last_error: clean.last_error ?? null,
+      pending_jobs_count: clean.pending_jobs_count ?? 0,
+      updated_at: clean.updated_at,
+    };
+  });
+
   return {
     project,
     tasks: redactedTasks,
@@ -338,6 +400,8 @@ export function buildPushPayload(client: SqliteDb, projectId: string, since: num
     events: redactedEvents,
     checkpoints: redactedCheckpoints,
     decisions: redactedDecisions,
+    taskSummaries,
+    intelligenceStatus,
     since,
   };
 }
@@ -350,6 +414,8 @@ export function applyPull(
     events: Array<Record<string, unknown>>;
     checkpoints: Array<Record<string, unknown>>;
     decisions?: Array<Record<string, unknown>>;
+    taskSummaries?: Array<Record<string, unknown>>;
+    intelligenceStatus?: Array<Record<string, unknown>>;
     syncLevel?: SyncLevel;
   },
   localProjectId?: string
@@ -368,6 +434,14 @@ export function applyPull(
     localProjectId
       ? { ...row, project_id: localProjectId, is_remote: 1, ...extra }
       : { ...row, is_remote: 1, ...extra };
+  const toSqliteParam = (v: unknown): number | string | bigint | Buffer | null => {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "boolean") return v ? 1 : 0;
+    if (typeof v === "number" || typeof v === "string" || typeof v === "bigint" || Buffer.isBuffer(v)) {
+      return v;
+    }
+    return JSON.stringify(v);
+  };
   const upsert = (table: string, row: Record<string, unknown>, cols: string[]) => {
     const placeholders = cols.map(() => "?").join(",");
     const updates = cols
@@ -379,18 +453,20 @@ export function applyPull(
         `INSERT INTO ${table} (${cols.join(",")}) VALUES (${placeholders})
          ON CONFLICT(id) DO UPDATE SET ${updates}`
       )
-      .run(...cols.map((c) => row[c] ?? null));
+      .run(...cols.map((c) => toSqliteParam(row[c])));
     n++;
   };
 
   for (const t of data.tasks) {
     const row = mapRow(snakeToRow(t), {
       author_user_id: t.created_by_user_id ?? t.author_user_id ?? null,
+      title_source: t.title_source ?? "prompt",
     });
     upsert("tasks", row, [
       "id",
       "project_id",
       "title",
+      "title_source",
       "status",
       "source",
       "is_remote",
@@ -482,7 +558,24 @@ export function applyPull(
   }
   if (decisionsVisible && Array.isArray(data.decisions)) {
     for (const d of data.decisions) {
-      upsert("decisions", mapRow(snakeToRow(d)), [
+      const mapped = mapRow(snakeToRow(d));
+      const existing = client.sqlite
+        .prepare(`SELECT updated_at, review_status, verdict FROM decisions WHERE id = ?`)
+        .get(String(mapped.id ?? "")) as
+        | { updated_at: number; review_status?: string; verdict?: string }
+        | undefined;
+      // Never overwrite newer verified/human-reviewed local knowledge with stale pulled data
+      if (existing) {
+        const incomingUpdated = Number(mapped.updated_at ?? 0);
+        if (existing.updated_at > incomingUpdated) continue;
+        if (
+          (existing.review_status === "accepted" || existing.review_status === "rejected") &&
+          String(mapped.review_status ?? "unreviewed") === "unreviewed"
+        ) {
+          continue;
+        }
+      }
+      upsert("decisions", mapped, [
         "id",
         "project_id",
         "task_id",
@@ -497,9 +590,83 @@ export function applyPull(
         "author_user_id",
         "is_remote",
         "task_events_hash",
+        "category",
+        "rationale",
+        "rationale_type",
+        "review_status",
+        "prompt_version",
+        "superseded_by",
+        "superseded_at",
         "created_at",
         "updated_at",
       ]);
+    }
+  }
+  if (Array.isArray(data.taskSummaries)) {
+    for (const s of data.taskSummaries) {
+      const row = snakeToRow(s);
+      client.sqlite
+        .prepare(
+          `INSERT INTO task_summaries (task_id, events_hash, summary_text, cited_event_ids_json, model, prompt_version, next_steps_json, outcome_status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(task_id) DO UPDATE SET
+             events_hash = excluded.events_hash,
+             summary_text = CASE WHEN excluded.summary_text != '' THEN excluded.summary_text ELSE task_summaries.summary_text END,
+             cited_event_ids_json = CASE WHEN excluded.cited_event_ids_json != '[]' THEN excluded.cited_event_ids_json ELSE task_summaries.cited_event_ids_json END,
+             model = COALESCE(excluded.model, task_summaries.model),
+             prompt_version = COALESCE(excluded.prompt_version, task_summaries.prompt_version),
+             next_steps_json = COALESCE(excluded.next_steps_json, task_summaries.next_steps_json),
+             outcome_status = COALESCE(excluded.outcome_status, task_summaries.outcome_status)`
+        )
+        .run(
+          String(row.task_id ?? ""),
+          String(row.events_hash ?? ""),
+          String(row.summary_text ?? ""),
+          String(row.cited_event_ids_json ?? "[]"),
+          row.model ? String(row.model) : null,
+          row.prompt_version ? String(row.prompt_version) : null,
+          row.next_steps_json ? String(row.next_steps_json) : null,
+          row.outcome_status ? String(row.outcome_status) : null,
+          Number(row.created_at ?? Date.now())
+        );
+      n++;
+    }
+  }
+  if (Array.isArray(data.intelligenceStatus)) {
+    for (const tis of data.intelligenceStatus) {
+      const row = snakeToRow(tis);
+      client.sqlite
+        .prepare(
+          `INSERT INTO task_intelligence_status (
+             task_id, project_id, status, last_events_hash, last_processed_event_ts,
+             last_processed_event_id, last_model, last_prompt_version, last_updated_at,
+             last_error, pending_jobs_count, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(task_id) DO UPDATE SET
+             status = excluded.status,
+             last_events_hash = COALESCE(excluded.last_events_hash, task_intelligence_status.last_events_hash),
+             last_model = COALESCE(excluded.last_model, task_intelligence_status.last_model),
+             last_prompt_version = COALESCE(excluded.last_prompt_version, task_intelligence_status.last_prompt_version),
+             last_updated_at = COALESCE(excluded.last_updated_at, task_intelligence_status.last_updated_at),
+             last_error = excluded.last_error,
+             updated_at = excluded.updated_at
+           WHERE excluded.updated_at >= task_intelligence_status.updated_at`
+        )
+        .run(
+          String(row.task_id ?? ""),
+          String(row.project_id ?? ""),
+          String(row.status ?? "idle"),
+          row.last_events_hash ? String(row.last_events_hash) : null,
+          row.last_processed_event_ts != null ? Number(row.last_processed_event_ts) : null,
+          row.last_processed_event_id ? String(row.last_processed_event_id) : null,
+          row.last_model ? String(row.last_model) : null,
+          row.last_prompt_version ? String(row.last_prompt_version) : null,
+          row.last_updated_at != null ? Number(row.last_updated_at) : null,
+          row.last_error ? String(row.last_error) : null,
+          Number(row.pending_jobs_count ?? 0),
+          Number(row.updated_at ?? Date.now())
+        );
+      n++;
     }
   }
   return n;

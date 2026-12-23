@@ -19,6 +19,12 @@ export const ACTIONS = [
   "task:set_private",
   "task:rename_any",
   "task:delete_any",
+  "intelligence:retry_own",
+  "intelligence:retry_any",
+  "decision:review_own",
+  "decision:review_any",
+  "decision:edit_own",
+  "decision:edit_any",
   "invite:member",
   "invite:admin",
   "member:remove_member",
@@ -53,6 +59,12 @@ export const PERMISSION_MATRIX: Record<Action, readonly Role[]> = {
   "task:set_private": ["owner", "admin", "member"],
   "task:rename_any": ["owner", "admin"],
   "task:delete_any": ["owner", "admin"],
+  "intelligence:retry_own": ["owner", "admin", "member"],
+  "intelligence:retry_any": ["owner", "admin"],
+  "decision:review_own": ["owner", "admin", "member"],
+  "decision:review_any": ["owner", "admin"],
+  "decision:edit_own": ["owner", "admin", "member"],
+  "decision:edit_any": ["owner", "admin"],
   "invite:member": ["owner", "admin"],
   "invite:admin": ["owner"],
   "member:remove_member": ["owner", "admin"],
@@ -82,7 +94,13 @@ export function can(role: Role, action: Action, ctx: AuthzContext = {}): boolean
   }
 
   // Own-resource checks
-  if (action === "task:rename_own" || action === "task:delete_own") {
+  if (
+    action === "task:rename_own" ||
+    action === "task:delete_own" ||
+    action === "intelligence:retry_own" ||
+    action === "decision:review_own" ||
+    action === "decision:edit_own"
+  ) {
     if (
       ctx.actorUserId &&
       ctx.resourceOwnerUserId &&

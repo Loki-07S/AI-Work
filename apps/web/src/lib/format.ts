@@ -130,3 +130,15 @@ export function mergeTimelineRows(events: TimelineInputEvent[]): MergedTimelineE
   }
   return out;
 }
+
+export function agentLabel(agent: string | null | undefined): string {
+  if (agent === "claude_code") return "Claude Code";
+  if (agent === "antigravity") return "Antigravity";
+  return "Cursor";
+}
+
+export function agentChipClass(agent: string | null | undefined): string {
+  if (agent === "claude_code") return "chip cld";
+  if (agent === "antigravity") return "chip edt";
+  return "chip cur";
+}

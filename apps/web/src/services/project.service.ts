@@ -1,5 +1,5 @@
 import { can } from "@aiwork/authz";
-import type { SyncLevel } from "@aiwork/sync";
+import type { SyncLevel } from "@aiwork/sync/sync-levels";
 import { recordAudit } from "@/lib/audit";
 import { getSql, type SqlClient } from "@/lib/db";
 import type { TenantContext } from "@/lib/tenant";

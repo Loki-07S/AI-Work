@@ -1,4 +1,4 @@
-import { nowMs, withTenantTx, type SqlClient } from "@/lib/db";
+import { newId, nowMs, withTenantTx, type SqlClient } from "@/lib/db";
 
 export async function getDashboardRepo(
   orgId: string,
@@ -186,7 +186,7 @@ export async function getTaskDetailRepo(
 
       const task = taskRows[0] as { id: string; project_id: string; title: string };
       const eventFetchLimit = opts.byTurn ? 500 : opts.limit + 1;
-      const [agentRuns, rawEvents, checkpoints, fileRows, peerTasks, contributors, decisionRows] = await Promise.all([
+      const [agentRuns, rawEvents, checkpoints, fileRows, peerTasks, contributors, decisionRows, intelligenceStatusRows, intelligenceJobs, summaryRows] = await Promise.all([
         tx`
           SELECT r.*, d.name AS device_name, d.os AS device_os,
                  COALESCE(u.display_name, u.name, CASE WHEN m.user_id IS NULL THEN 'Former member' ELSE split_part(u.email, '@', 1) END) AS author_label
@@ -220,6 +220,24 @@ export async function getTaskDetailRepo(
           SELECT * FROM decisions
           WHERE task_id = ${taskId} AND org_id = ${orgId}
           ORDER BY updated_at DESC
+        `.catch(() => []),
+        tx`
+          SELECT * FROM task_intelligence_status
+          WHERE task_id = ${taskId} AND org_id = ${orgId}
+          LIMIT 1
+        `.catch(() => []),
+        tx`
+          SELECT id, job_type, status, attempts, max_attempts, model, provider, prompt_version, tokens_used, last_error, created_at, updated_at, completed_at
+          FROM intelligence_jobs
+          WHERE task_id = ${taskId} AND org_id = ${orgId}
+          ORDER BY updated_at DESC
+          LIMIT 20
+        `.catch(() => []),
+        tx`
+          SELECT task_id, events_hash, summary_text, cited_event_ids_json, model, prompt_version, next_steps_json, outcome_status, created_at, updated_at
+          FROM task_summaries
+          WHERE task_id = ${taskId} AND org_id = ${orgId}
+          LIMIT 1
         `.catch(() => []),
       ]);
 
@@ -258,6 +276,9 @@ export async function getTaskDetailRepo(
         peerTasks,
         contributors,
         decisionRows,
+        intelligenceStatus: intelligenceStatusRows[0] ?? null,
+        intelligenceJobs,
+        persistedSummary: summaryRows[0] ?? null,
       };
     },
     sqlOverride
@@ -346,11 +367,22 @@ export async function detachRunRepo(
     orgId,
     async (tx) => {
       const runs = await tx`
-        SELECT id, user_id, task_id FROM agent_runs
+        SELECT id, user_id, task_id, project_id, agent, started_at, ended_at FROM agent_runs
         WHERE id = ${runId} AND task_id = ${taskId} AND org_id = ${orgId}
         LIMIT 1
+        FOR UPDATE
       `;
-      const run = runs[0] as { id: string; user_id: string | null; task_id: string } | undefined;
+      const run = runs[0] as
+        | {
+            id: string;
+            user_id: string | null;
+            task_id: string;
+            project_id: string;
+            agent: string;
+            started_at: number;
+            ended_at: number | null;
+          }
+        | undefined;
       if (!run) return { ok: false, status: 404, error: "Run not found on this task" };
       if (!canDetachAny && run.user_id && run.user_id !== actorUserId) {
         return { ok: false, status: 403, error: "Forbidden" };
@@ -372,28 +404,91 @@ export async function detachRunRepo(
           /* ignore */
         }
       }
-      if (!fromTaskId) {
-        return { ok: false, status: 400, error: "No attach history found for this run" };
-      }
 
       const ts = nowMs();
+      if (fromTaskId) {
+        await tx`
+          UPDATE tasks SET status = 'open', updated_at = ${ts}
+          WHERE id = ${fromTaskId} AND org_id = ${orgId} AND status = 'merged'
+        `;
+      } else {
+        const countRows = await tx`
+          SELECT COUNT(*)::int AS cnt FROM agent_runs WHERE task_id = ${taskId} AND org_id = ${orgId}
+        `;
+        if (Number((countRows[0] as { cnt: number } | undefined)?.cnt ?? 0) <= 1) {
+          return { ok: false, status: 400, error: "Cannot detach the only run on a task" };
+        }
+        const promptRows = await tx`
+          SELECT summary FROM events
+          WHERE agent_run_id = ${runId} AND org_id = ${orgId} AND type = 'USER_PROMPT'
+          ORDER BY ts ASC
+          LIMIT 1
+        `;
+        const firstPrompt = String((promptRows[0] as { summary?: string } | undefined)?.summary ?? "").trim();
+        const newTitle = (firstPrompt || `${run.agent} session ${runId.slice(0, 8)}`).slice(0, 80);
+        fromTaskId = newId();
+        await tx`
+          INSERT INTO tasks (id, org_id, project_id, created_by_user_id, title, title_source, status, source, created_at, updated_at)
+          VALUES (${fromTaskId}, ${orgId}, ${run.project_id}, ${run.user_id ?? actorUserId}, ${newTitle}, ${firstPrompt ? "prompt" : "auto"}, 'open', 'auto', ${ts}, ${ts})
+        `;
+      }
+      const restoredTaskId: string = fromTaskId;
       await tx`
-        UPDATE tasks SET status = 'open', updated_at = ${ts}
-        WHERE id = ${fromTaskId} AND org_id = ${orgId} AND status = 'merged'
+        UPDATE agent_runs SET task_id = ${restoredTaskId}, updated_at = ${ts}
+        WHERE id = ${runId} AND task_id = ${taskId} AND org_id = ${orgId}
       `;
       await tx`
-        UPDATE agent_runs SET task_id = ${fromTaskId}, updated_at = ${ts}
-        WHERE id = ${runId} AND org_id = ${orgId}
-      `;
-      await tx`
-        UPDATE events SET task_id = ${fromTaskId}, updated_at = ${ts}
+        UPDATE events SET task_id = ${restoredTaskId}, updated_at = ${ts}
         WHERE agent_run_id = ${runId} AND org_id = ${orgId} AND type != 'TASK_ATTACHED'
       `;
+      const cpWindowStart = Number(run.started_at) - 5000;
+      const cpWindowEnd = Number(run.ended_at ?? run.started_at) + 15000;
       await tx`
-        UPDATE checkpoints SET task_id = ${fromTaskId}, updated_at = ${ts}
-        WHERE agent_run_id = ${runId} AND org_id = ${orgId}
+        UPDATE checkpoints SET task_id = ${restoredTaskId}, updated_at = ${ts}
+        WHERE task_id = ${taskId}
+          AND org_id = ${orgId}
+          AND (
+            agent_run_id = ${runId}
+            OR (agent_run_id IS NULL AND created_at >= ${cpWindowStart} AND created_at <= ${cpWindowEnd})
+          )
       `;
-      return { ok: true, restoredTaskId: fromTaskId };
+      const movedEventRows = await tx`
+        SELECT id FROM events
+        WHERE agent_run_id = ${runId} AND task_id = ${restoredTaskId} AND org_id = ${orgId}
+      `;
+      const movedEventIds = new Set(
+        (movedEventRows as unknown as Array<{ id: string }>).map((e) => String(e.id))
+      );
+      if (movedEventIds.size > 0) {
+        const remainingEventRows = await tx`
+          SELECT id FROM events WHERE task_id = ${taskId} AND org_id = ${orgId}
+        `;
+        const remainingEventIds = new Set(
+          (remainingEventRows as unknown as Array<{ id: string }>).map((e) => String(e.id))
+        );
+        const taskDecisions = await tx`
+          SELECT id, source_event_ids_json FROM decisions
+          WHERE task_id = ${taskId} AND org_id = ${orgId}
+        `;
+        for (const d of taskDecisions as unknown as Array<{ id: string; source_event_ids_json: string | null }>) {
+          let cited: string[] = [];
+          try {
+            const parsed = JSON.parse(d.source_event_ids_json ?? "[]");
+            if (Array.isArray(parsed)) cited = parsed.map(String);
+          } catch {
+            cited = [];
+          }
+          const citesMoved = cited.some((id) => movedEventIds.has(id));
+          const citesRemaining = cited.some((id) => remainingEventIds.has(id));
+          if (citesMoved && !citesRemaining) {
+            await tx`
+              UPDATE decisions SET task_id = ${restoredTaskId}, updated_at = ${ts}
+              WHERE id = ${d.id} AND org_id = ${orgId}
+            `;
+          }
+        }
+      }
+      return { ok: true, restoredTaskId };
     },
     sqlOverride
   );

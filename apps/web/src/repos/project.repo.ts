@@ -1,4 +1,4 @@
-import { sanitizeEventForSyncLevel, type SyncLevel } from "@aiwork/sync";
+import { sanitizeEventForSyncLevel, type SyncLevel } from "@aiwork/sync/sync-levels";
 import { newId, nowMs, withTenantTx, type SqlClient } from "@/lib/db";
 
 export async function resolveProjectRepo(
@@ -380,6 +380,7 @@ export async function listProjectTasksRepo(
                COALESCE(u.display_name, u.name, CASE WHEN m.user_id IS NULL THEN 'Former member' ELSE split_part(u.email, '@', 1) END) AS author_label,
                CASE WHEN m.user_id IS NULL THEN true ELSE false END AS is_former_member,
                (SELECT r1.agent FROM agent_runs r1 WHERE r1.task_id = t.id AND r1.org_id = ${orgId} ORDER BY r1.started_at DESC LIMIT 1) AS primary_agent,
+               COALESCE((SELECT ARRAY_AGG(DISTINCT ra1.agent) FROM agent_runs ra1 WHERE ra1.task_id = t.id AND ra1.org_id = ${orgId}), ARRAY[]::text[]) AS agents,
                (SELECT r2.git_branch FROM agent_runs r2 WHERE r2.task_id = t.id AND r2.org_id = ${orgId} AND r2.git_branch IS NOT NULL ORDER BY r2.started_at DESC LIMIT 1) AS git_branch,
                COUNT(DISTINCT r.user_id)::int AS contributor_count
         FROM tasks t

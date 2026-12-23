@@ -1,4 +1,5 @@
 import {
+  normalizeAntigravityHook,
   normalizeClaudeCodeHook,
   normalizeCursorHook,
   type AgentKind,
@@ -190,7 +191,9 @@ export function normalizeHookPayload(
   const events =
     agent === "cursor"
       ? normalizeCursorHook(redactedRaw)
-      : normalizeClaudeCodeHook(redactedRaw);
+      : agent === "antigravity"
+        ? normalizeAntigravityHook(redactedRaw)
+        : normalizeClaudeCodeHook(redactedRaw);
 
   return events.map((ev) => {
     const sumRes = safeRedactText(ev.summary);
@@ -288,7 +291,6 @@ export function maybeSpawnBackgroundJobs(result: CollectResult): void {
       child.unref();
     };
     if (shouldTitle) spawnBg(["title-gen"]);
-    if (isStopOrComplete && hasApiKey && autoDecisions) spawnBg(["decide-sweep"]);
     if (isStopOrComplete && autoSync) spawnBg(["sync", "--quiet"]);
 
     // Phase B snapshot triggers (detached, non-blocking; skip if not a git repo/worktree)
@@ -385,3 +387,5 @@ export async function runHookProcess(agent: AgentKind): Promise<void> {
 }
 
 export * from "./decisions.js";
+export * from "./summary.js";
+export * from "./intelligence-worker.js";

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, desc, eq, like, sql } from "drizzle-orm";
 import type { AgentKind, NormalizedEvent } from "@aiwork/core";
 import { newId, nowMs } from "@aiwork/core";
@@ -204,6 +205,20 @@ export function getOrCreateRunForSession(
         .where(eq(agentRuns.id, existing.id))
         .run();
     }
+    if (args.titleHint) {
+      const tRow = client.sqlite
+        .prepare(`SELECT title_source FROM tasks WHERE id = ?`)
+        .get(existing.taskId) as { title_source: string } | undefined;
+      if (tRow?.title_source === "auto") {
+        const nextTitle = args.titleHint.slice(0, 80);
+        const tsNow = nowMs();
+        client.sqlite
+          .prepare(`UPDATE tasks SET title = ?, title_source = 'prompt', updated_at = ? WHERE id = ? AND title_source = 'auto'`)
+          .run(nextTitle, tsNow, existing.taskId);
+        client.sqlite.prepare(`DELETE FROM tasks_fts WHERE task_id = ?`).run(existing.taskId);
+        client.sqlite.prepare(`INSERT INTO tasks_fts(task_id, title) VALUES(?, ?)`).run(existing.taskId, nextTitle);
+      }
+    }
     return { runId: existing.id, taskId: existing.taskId, created: false };
   }
 
@@ -291,12 +306,22 @@ export function insertNormalizedEvents(
     VALUES (?, ?, ?, ?, ?, ?)
   `);
 
+  const affectedTasks = new Map<
+    string,
+    { hasMeaningful: boolean; hasStop: boolean; hasDone: boolean; hasContradiction: boolean }
+  >();
+
   const tx = client.sqlite.transaction((items: NormalizedEvent[]) => {
     for (const ev of items) {
-      const titleHint =
-        ev.type === "USER_PROMPT" && typeof ev.payload.text === "string"
-          ? formatPlaceholderTitle(String(ev.payload.text))
+      const promptText =
+        ev.type === "USER_PROMPT"
+          ? typeof ev.payload.text === "string"
+            ? ev.payload.text
+            : typeof (ev.payload.text as { text?: unknown } | undefined)?.text === "string"
+              ? String((ev.payload.text as { text: string }).text)
+              : ev.summary
           : undefined;
+      const titleHint = promptText ? formatPlaceholderTitle(promptText) : undefined;
       const { runId, taskId } = getOrCreateRunForSession(client, {
         projectId,
         agent: ev.agent,
@@ -351,12 +376,80 @@ export function insertNormalizedEvents(
           .where(eq(tasks.id, taskId))
           .run();
         inserted++;
+
+        const flags = affectedTasks.get(taskId) ?? {
+          hasMeaningful: false,
+          hasStop: false,
+          hasDone: false,
+          hasContradiction: false,
+        };
+        const evType: string = ev.type;
+        if (["USER_PROMPT", "FILE_EDIT", "COMMAND", "TEST", "ERROR", "RESTORE", "TASK_COMPLETED", "TASK_DONE"].includes(evType)) {
+          flags.hasMeaningful = true;
+        }
+        if (evType === "TASK_COMPLETED" || evType === "TASK_DONE" || evType === "RESTORE") {
+          flags.hasStop = true;
+        }
+        if (evType === "TASK_DONE") flags.hasDone = true;
+        if (
+          evType === "ERROR" ||
+          evType === "RESTORE" ||
+          (evType === "TEST" && (ev.payload as { passed?: boolean }).passed === false)
+        ) {
+          flags.hasContradiction = true;
+        }
+        affectedTasks.set(taskId, flags);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("UNIQUE") || msg.includes("unique")) {
           skipped++;
         } else {
           throw err;
+        }
+      }
+    }
+
+    // Atomically enqueue intelligence jobs inside the same SQLite transaction
+    for (const [taskId, flags] of affectedTasks.entries()) {
+      const hash = computeTaskEventsHashFromDb(client, taskId);
+      if (flags.hasMeaningful) {
+        enqueueIntelligenceJob(client, {
+          projectId,
+          taskId,
+          jobType: "outcome_update",
+          eventsHash: hash,
+          debounceMs: 2_000,
+        });
+      }
+      if (flags.hasStop) {
+        const debounceMs = flags.hasDone ? 0 : 15_000;
+        enqueueIntelligenceJob(client, {
+          projectId,
+          taskId,
+          jobType: "summary_generate",
+          eventsHash: hash,
+          debounceMs,
+        });
+        enqueueIntelligenceJob(client, {
+          projectId,
+          taskId,
+          jobType: "decision_extract",
+          eventsHash: hash,
+          debounceMs,
+        });
+      }
+      if (flags.hasContradiction) {
+        const hasDecisions = Boolean(
+          client.sqlite.prepare(`SELECT 1 FROM decisions WHERE task_id = ? LIMIT 1`).get(taskId)
+        );
+        if (hasDecisions) {
+          enqueueIntelligenceJob(client, {
+            projectId,
+            taskId,
+            jobType: "decision_reverify",
+            eventsHash: hash,
+            debounceMs: 5_000,
+          });
         }
       }
     }
@@ -369,14 +462,39 @@ export function insertNormalizedEvents(
   return { inserted, skipped };
 }
 
-export function listEventsForTask(client: SqliteDb, taskId: string, limit = 500) {
+export function listEventsForTask(
+  client: SqliteDb,
+  taskId: string,
+  limit = 500,
+  opts?: { offset?: number; order?: "asc" | "desc" }
+) {
+  const offset = Math.max(0, opts?.offset ?? 0);
+  if (opts?.order === "desc") {
+    return client.db
+      .select()
+      .from(events)
+      .where(eq(events.taskId, taskId))
+      .orderBy(desc(events.ts), desc(events.id))
+      .limit(limit)
+      .offset(offset)
+      .all()
+      .reverse();
+  }
   return client.db
     .select()
     .from(events)
     .where(eq(events.taskId, taskId))
-    .orderBy(events.ts)
+    .orderBy(events.ts, events.id)
     .limit(limit)
+    .offset(offset)
     .all();
+}
+
+export function countEventsForTask(client: SqliteDb, taskId: string): number {
+  const row = client.sqlite
+    .prepare(`SELECT COUNT(*) AS cnt FROM events WHERE task_id = ?`)
+    .get(taskId) as { cnt: number } | undefined;
+  return Number(row?.cnt ?? 0);
 }
 
 export function listRecentEvents(client: SqliteDb, projectId: string, limit = 50) {
@@ -427,6 +545,9 @@ export function searchLocal(client: SqliteDb, query: string, limit = 40) {
       type: r.type,
       summary: r.summary,
       snippet: r.snip || r.summary,
+      payloadText: r.payload_text
+        ? r.payload_text.slice(0, r.type === "USER_PROMPT" ? 1500 : 500)
+        : undefined,
       filePaths: r.file_paths,
     }));
   } catch {
@@ -1173,4 +1294,580 @@ export function requeueAllForSync(
     return { tasks: t, agentRuns: r, events: e, checkpoints: c };
   });
   return tx();
+}
+
+export function getAttributionCache(client: SqliteDb, cacheKey: string): string | null {
+  const row = client.sqlite
+    .prepare(`SELECT result_json FROM attribution_cache WHERE cache_key = ?`)
+    .get(cacheKey) as { result_json: string } | undefined;
+  return row?.result_json ?? null;
+}
+
+export function setAttributionCache(client: SqliteDb, cacheKey: string, resultJson: string): void {
+  client.sqlite
+    .prepare(
+      `INSERT INTO attribution_cache (cache_key, result_json, created_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(cache_key) DO UPDATE SET result_json = excluded.result_json, created_at = excluded.created_at`
+    )
+    .run(cacheKey, resultJson, nowMs());
+}
+
+export type AttributionCheckpointRow = {
+  id: string;
+  taskId: string;
+  agentRunId: string | null;
+  kind: string;
+  gitCommit: string;
+  snapshotRef: string | null;
+  treeHash: string | null;
+  eventSeq: number | null;
+  createdAt: number;
+};
+
+export function listSnapshotsForAttribution(
+  client: SqliteDb,
+  projectId: string,
+  opts: { sinceTs?: number; limit?: number } = {}
+): AttributionCheckpointRow[] {
+  const sinceTs = opts.sinceTs ?? 0;
+  const limit = opts.limit ?? 200;
+  // Fetch newest up to `limit`, then sort chronologically with deterministic tie-breakers
+  const rows = client.sqlite
+    .prepare(
+      `SELECT id, task_id AS taskId, COALESCE(agent_run_id, run_id) AS agentRunId,
+              kind, git_commit AS gitCommit, snapshot_ref AS snapshotRef,
+              tree_hash AS treeHash, event_seq AS eventSeq, created_at AS createdAt
+       FROM checkpoints
+       WHERE project_id = ? AND is_remote = 0 AND created_at >= ?
+       ORDER BY created_at DESC, COALESCE(event_seq, 0) DESC, id DESC
+       LIMIT ?`
+    )
+    .all(projectId, sinceTs, limit) as AttributionCheckpointRow[];
+
+  return rows.sort((a, b) => {
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+    const seqA = a.eventSeq ?? 0;
+    const seqB = b.eventSeq ?? 0;
+    if (seqA !== seqB) return seqA - seqB;
+    const refSeqA = extractRefSeq(a.snapshotRef);
+    const refSeqB = extractRefSeq(b.snapshotRef);
+    if (refSeqA !== refSeqB) return refSeqA - refSeqB;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+function extractRefSeq(ref: string | null): number {
+  if (!ref) return 0;
+  const m = ref.match(/\/(\d+)$/);
+  return m ? Number(m[1]) : 0;
+}
+
+export type AttributionEventRow = {
+  id: string;
+  taskId: string;
+  agentRunId: string;
+  type: string;
+  ts: number;
+  payloadJson: string;
+};
+
+export function listEventsForAttribution(
+  client: SqliteDb,
+  projectId: string,
+  opts: { sinceTs?: number } = {}
+): AttributionEventRow[] {
+  const sinceTs = opts.sinceTs ?? 0;
+  return client.sqlite
+    .prepare(
+      `SELECT id, task_id AS taskId, agent_run_id AS agentRunId, type, ts, payload_json AS payloadJson
+       FROM events
+       WHERE project_id = ? AND is_remote = 0 AND ts >= ?
+         AND type IN ('USER_PROMPT', 'TASK_COMPLETED', 'FILE_EDIT', 'COMMAND', 'TEST')
+       ORDER BY ts ASC, id ASC`
+    )
+    .all(projectId, sinceTs) as AttributionEventRow[];
+}
+
+export function listTaskTitlesMap(client: SqliteDb, projectId: string): Record<string, string> {
+  const rows = client.sqlite
+    .prepare(`SELECT id, title FROM tasks WHERE project_id = ?`)
+    .all(projectId) as Array<{ id: string; title: string }>;
+  const out: Record<string, string> = {};
+  for (const r of rows) out[r.id] = r.title;
+  return out;
+}
+
+export type StagingSessionState = "prepared" | "committed" | "undone" | "failed";
+
+export type StagingSessionRow = {
+  id: string;
+  projectId: string;
+  taskId: string;
+  state: StagingSessionState;
+  filesJson: string;
+  hunkCount: number;
+  backupPath: string;
+  originalIndexSha256: string;
+  resultingIndexSha256: string;
+  indexTreeHash: string;
+  committedSha: string | null;
+  createdAt: number;
+};
+
+export function createStagingSession(
+  client: SqliteDb,
+  args: Omit<StagingSessionRow, "committedSha" | "createdAt"> & { committedSha?: string | null }
+): void {
+  client.sqlite
+    .prepare(
+      `INSERT INTO staging_sessions
+       (id, project_id, task_id, state, files_json, hunk_count, backup_path, original_index_sha256, resulting_index_sha256, index_tree_hash, committed_sha, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      args.id,
+      args.projectId,
+      args.taskId,
+      args.state,
+      args.filesJson,
+      args.hunkCount,
+      args.backupPath,
+      args.originalIndexSha256,
+      args.resultingIndexSha256,
+      args.indexTreeHash,
+      args.committedSha ?? null,
+      nowMs()
+    );
+}
+
+export function updateStagingSessionState(
+  client: SqliteDb,
+  id: string,
+  state: StagingSessionState,
+  committedSha?: string | null
+): void {
+  if (committedSha !== undefined) {
+    client.sqlite
+      .prepare(`UPDATE staging_sessions SET state = ?, committed_sha = ? WHERE id = ?`)
+      .run(state, committedSha, id);
+  } else {
+    client.sqlite
+      .prepare(`UPDATE staging_sessions SET state = ? WHERE id = ?`)
+      .run(state, id);
+  }
+}
+
+export function getLatestStagingSession(
+  client: SqliteDb,
+  projectId: string,
+  states?: StagingSessionState[]
+): StagingSessionRow | null {
+  const base = `SELECT id, project_id AS projectId, task_id AS taskId, state, files_json AS filesJson,
+                       hunk_count AS hunkCount, backup_path AS backupPath,
+                       original_index_sha256 AS originalIndexSha256,
+                       resulting_index_sha256 AS resultingIndexSha256,
+                       index_tree_hash AS indexTreeHash, committed_sha AS committedSha,
+                       created_at AS createdAt
+                FROM staging_sessions WHERE project_id = ?`;
+  if (states && states.length > 0) {
+    const placeholders = states.map(() => "?").join(", ");
+    const row = client.sqlite
+      .prepare(`${base} AND state IN (${placeholders}) ORDER BY created_at DESC, id DESC LIMIT 1`)
+      .get(projectId, ...states) as StagingSessionRow | undefined;
+    return row ?? null;
+  }
+  const row = client.sqlite
+    .prepare(`${base} ORDER BY created_at DESC, id DESC LIMIT 1`)
+    .get(projectId) as StagingSessionRow | undefined;
+  return row ?? null;
+}
+
+export function getCommittedStagingSessionByTree(
+  client: SqliteDb,
+  projectId: string,
+  treeHash: string
+): StagingSessionRow | null {
+  const row = client.sqlite
+    .prepare(
+      `SELECT id, project_id AS projectId, task_id AS taskId, state, files_json AS filesJson,
+              hunk_count AS hunkCount, backup_path AS backupPath,
+              original_index_sha256 AS originalIndexSha256,
+              resulting_index_sha256 AS resultingIndexSha256,
+              index_tree_hash AS indexTreeHash, committed_sha AS committedSha,
+              created_at AS createdAt
+       FROM staging_sessions
+       WHERE project_id = ? AND state = 'committed' AND index_tree_hash = ? AND committed_sha IS NULL
+       ORDER BY created_at DESC, id DESC LIMIT 1`
+    )
+    .get(projectId, treeHash) as StagingSessionRow | undefined;
+  return row ?? null;
+}
+
+export type IntelligenceJobType =
+  | "outcome_update"
+  | "summary_generate"
+  | "decision_extract"
+  | "decision_reverify";
+
+export type IntelligenceJobStatus = "pending" | "running" | "succeeded" | "failed" | "skipped";
+
+export type IntelligenceJobRow = {
+  id: string;
+  projectId: string;
+  taskId: string;
+  jobType: IntelligenceJobType;
+  eventsHash: string;
+  dedupeKey: string;
+  status: IntelligenceJobStatus;
+  attempts: number;
+  maxAttempts: number;
+  debounceUntil: number;
+  nextRunAt: number;
+  model: string | null;
+  provider: string | null;
+  promptVersion: string | null;
+  tokensUsed: number;
+  lastError: string | null;
+  leaseOwner: string | null;
+  leaseExpiresAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+};
+
+export type TaskIntelligenceStatusRow = {
+  taskId: string;
+  projectId: string;
+  status: "idle" | "pending" | "running" | "succeeded" | "failed" | "disabled";
+  lastEventsHash: string | null;
+  lastProcessedEventTs: number | null;
+  lastProcessedEventId: string | null;
+  lastModel: string | null;
+  lastPromptVersion: string | null;
+  lastUpdatedAt: number | null;
+  lastError: string | null;
+  pendingJobsCount: number;
+  updatedAt: number;
+};
+
+export function computeTaskEventsHashFromDb(client: SqliteDb, taskId: string): string {
+  const rows = client.sqlite
+    .prepare(`SELECT id, type, ts FROM events WHERE task_id = ? ORDER BY ts ASC, id ASC`)
+    .all(taskId) as Array<{ id: string; type: string; ts: number }>;
+  const payload = rows.map((r) => `${r.id}:${r.type}:${r.ts}`).join("|");
+  return createHash("sha256").update(payload).digest("hex").slice(0, 32);
+}
+
+export function refreshTaskIntelligencePendingCount(client: SqliteDb, projectId: string, taskId: string): void {
+  const row = client.sqlite
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM intelligence_jobs
+       WHERE task_id = ? AND status IN ('pending', 'running')`
+    )
+    .get(taskId) as { cnt: number };
+  const cnt = row?.cnt ?? 0;
+  const ts = nowMs();
+  const existing = client.sqlite
+    .prepare(`SELECT status FROM task_intelligence_status WHERE task_id = ?`)
+    .get(taskId) as { status: string } | undefined;
+  const nextStatus =
+    cnt > 0
+      ? existing?.status === "running"
+        ? "running"
+        : "pending"
+      : existing?.status === "failed" || existing?.status === "disabled"
+        ? existing.status
+        : "succeeded";
+
+  client.sqlite
+    .prepare(
+      `INSERT INTO task_intelligence_status (task_id, project_id, status, pending_jobs_count, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(task_id) DO UPDATE SET
+         status = CASE WHEN ? > 0 THEN CASE WHEN task_intelligence_status.status = 'running' THEN 'running' ELSE 'pending' END ELSE task_intelligence_status.status END,
+         pending_jobs_count = excluded.pending_jobs_count,
+         updated_at = excluded.updated_at`
+    )
+    .run(taskId, projectId, nextStatus, cnt, ts, cnt);
+}
+
+export function enqueueIntelligenceJob(
+  client: SqliteDb,
+  args: {
+    projectId: string;
+    taskId: string;
+    jobType: IntelligenceJobType;
+    eventsHash: string;
+    debounceMs?: number;
+    maxAttempts?: number;
+    force?: boolean;
+  }
+): string {
+  const now = nowMs();
+  const debounceUntil = now + (args.debounceMs ?? 0);
+  const dedupeKey = `${args.taskId}:${args.jobType}:${args.eventsHash}`;
+
+  const pendingOlder = client.sqlite
+    .prepare(
+      `SELECT id, events_hash FROM intelligence_jobs
+       WHERE task_id = ? AND job_type = ? AND status = 'pending'
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(args.taskId, args.jobType) as { id: string; events_hash: string } | undefined;
+
+  if (pendingOlder && !args.force) {
+    if (pendingOlder.events_hash === args.eventsHash) {
+      client.sqlite
+        .prepare(`UPDATE intelligence_jobs SET debounce_until = ?, next_run_at = ?, updated_at = ? WHERE id = ?`)
+        .run(debounceUntil, debounceUntil, now, pendingOlder.id);
+      refreshTaskIntelligencePendingCount(client, args.projectId, args.taskId);
+      return pendingOlder.id;
+    }
+    client.sqlite
+      .prepare(`UPDATE intelligence_jobs SET status = 'skipped', last_error = 'superseded_by_newer_events', updated_at = ? WHERE id = ?`)
+      .run(now, pendingOlder.id);
+  }
+
+  const existingExact = client.sqlite
+    .prepare(`SELECT id, status FROM intelligence_jobs WHERE task_id = ? AND job_type = ? AND events_hash = ?`)
+    .get(args.taskId, args.jobType, args.eventsHash) as { id: string; status: string } | undefined;
+
+  if (existingExact) {
+    if (args.force || existingExact.status === "failed") {
+      client.sqlite
+        .prepare(
+          `UPDATE intelligence_jobs
+           SET status = 'pending', attempts = 0, debounce_until = ?, next_run_at = ?, last_error = NULL, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(debounceUntil, debounceUntil, now, existingExact.id);
+      refreshTaskIntelligencePendingCount(client, args.projectId, args.taskId);
+    }
+    return existingExact.id;
+  }
+
+  const id = newId();
+  client.sqlite
+    .prepare(
+      `INSERT INTO intelligence_jobs
+       (id, project_id, task_id, job_type, events_hash, dedupe_key, status, attempts, max_attempts, debounce_until, next_run_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      id,
+      args.projectId,
+      args.taskId,
+      args.jobType,
+      args.eventsHash,
+      dedupeKey,
+      args.maxAttempts ?? 4,
+      debounceUntil,
+      debounceUntil,
+      now,
+      now
+    );
+  refreshTaskIntelligencePendingCount(client, args.projectId, args.taskId);
+  return id;
+}
+
+export function recoverStaleIntelligenceJobs(
+  client: SqliteDb,
+  staleMs = 5 * 60 * 1000,
+  now = nowMs()
+): number {
+  const cutoff = now - staleMs;
+  const res = client.sqlite
+    .prepare(
+      `UPDATE intelligence_jobs
+       SET status = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+           last_error = COALESCE(last_error, 'recovered_from_interrupted_worker'),
+           lease_owner = NULL,
+           lease_expires_at = NULL,
+           next_run_at = ?,
+           updated_at = ?
+       WHERE status = 'running'
+         AND ((lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+              OR (lease_expires_at IS NULL AND updated_at <= ?))`
+    )
+    .run(now, now, now, cutoff);
+  return res.changes;
+}
+
+export function renewIntelligenceJobLease(
+  client: SqliteDb,
+  jobId: string,
+  leaseOwner: string,
+  leaseMs = 60_000,
+  now = nowMs()
+): boolean {
+  const res = client.sqlite
+    .prepare(
+      `UPDATE intelligence_jobs
+       SET lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND status = 'running' AND lease_owner = ?`
+    )
+    .run(now + leaseMs, now, jobId, leaseOwner);
+  return res.changes === 1;
+}
+
+export function claimNextDueIntelligenceJob(
+  client: SqliteDb,
+  now = nowMs(),
+  opts: { leaseOwner?: string; leaseMs?: number } = {}
+): IntelligenceJobRow | null {
+  const leaseOwner = opts.leaseOwner ?? `pid-${process.pid}`;
+  const leaseExpiresAt = now + (opts.leaseMs ?? 60_000);
+  const tx = client.sqlite.transaction(() => {
+    const row = client.sqlite
+      .prepare(
+        `SELECT id, project_id AS projectId, task_id AS taskId, job_type AS jobType,
+                events_hash AS eventsHash, dedupe_key AS dedupeKey, status, attempts,
+                max_attempts AS maxAttempts, debounce_until AS debounceUntil, next_run_at AS nextRunAt,
+                model, provider, prompt_version AS promptVersion, tokens_used AS tokensUsed,
+                last_error AS lastError, lease_owner AS leaseOwner, lease_expires_at AS leaseExpiresAt,
+                created_at AS createdAt, updated_at AS updatedAt, completed_at AS completedAt
+         FROM intelligence_jobs
+         WHERE status = 'pending' AND debounce_until <= ? AND next_run_at <= ?
+         ORDER BY CASE job_type WHEN 'outcome_update' THEN 0 WHEN 'summary_generate' THEN 1 WHEN 'decision_reverify' THEN 2 ELSE 3 END,
+                  created_at ASC
+         LIMIT 1`
+      )
+      .get(now, now) as IntelligenceJobRow | undefined;
+    if (!row) return null;
+
+    const upd = client.sqlite
+      .prepare(
+        `UPDATE intelligence_jobs
+         SET status = 'running', attempts = attempts + 1, lease_owner = ?, lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'pending'`
+      )
+      .run(leaseOwner, leaseExpiresAt, now, row.id);
+    if (upd.changes !== 1) return null;
+
+    client.sqlite
+      .prepare(
+        `INSERT INTO task_intelligence_status (task_id, project_id, status, updated_at)
+         VALUES (?, ?, 'running', ?)
+         ON CONFLICT(task_id) DO UPDATE SET status = 'running', updated_at = excluded.updated_at`
+      )
+      .run(row.taskId, row.projectId, now);
+
+    return {
+      ...row,
+      status: "running" as const,
+      attempts: row.attempts + 1,
+      leaseOwner,
+      leaseExpiresAt,
+    };
+  });
+  return tx.immediate();
+}
+
+export function listEventsAfterCursorForTask(
+  client: SqliteDb,
+  taskId: string,
+  cursorTs: number | null,
+  cursorId: string | null,
+  limit = 500
+) {
+  if (cursorTs == null || !cursorId) {
+    return client.sqlite
+      .prepare(
+        `SELECT id, type, ts, agent, summary, payload_json AS payloadJson, agent_run_id AS agentRunId
+         FROM events
+         WHERE task_id = ?
+         ORDER BY ts ASC, id ASC
+         LIMIT ?`
+      )
+      .all(taskId, limit) as Array<{
+      id: string;
+      type: string;
+      ts: number;
+      agent: string;
+      summary: string | null;
+      payloadJson: string;
+      agentRunId: string;
+    }>;
+  }
+  return client.sqlite
+    .prepare(
+      `SELECT id, type, ts, agent, summary, payload_json AS payloadJson, agent_run_id AS agentRunId
+       FROM events
+       WHERE task_id = ? AND (ts > ? OR (ts = ? AND id > ?))
+       ORDER BY ts ASC, id ASC
+       LIMIT ?`
+    )
+    .all(taskId, cursorTs, cursorTs, cursorId, limit) as Array<{
+    id: string;
+    type: string;
+    ts: number;
+    agent: string;
+    summary: string | null;
+    payloadJson: string;
+    agentRunId: string;
+  }>;
+}
+
+export function reconcileUnprocessedTasks(
+  client: SqliteDb,
+  projectId: string,
+  opts: { idleFallbackMs?: number; now?: number } = {}
+): number {
+  const now = opts.now ?? nowMs();
+  const idleCutoff = now - (opts.idleFallbackMs ?? 5 * 60 * 1000);
+  const rows = client.sqlite
+    .prepare(
+      `SELECT t.id, t.status, t.updated_at, tis.last_events_hash
+       FROM tasks t
+       LEFT JOIN task_intelligence_status tis ON tis.task_id = t.id
+       WHERE t.project_id = ? AND t.is_remote = 0`
+    )
+    .all(projectId) as Array<{
+    id: string;
+    status: string;
+    updated_at: number;
+    last_events_hash: string | null;
+  }>;
+
+  let enqueued = 0;
+  for (const r of rows) {
+    const hash = computeTaskEventsHashFromDb(client, r.id);
+    if (!hash || hash === r.last_events_hash) continue;
+    const active = client.sqlite
+      .prepare(
+        `SELECT 1 FROM intelligence_jobs
+         WHERE task_id = ? AND events_hash = ? AND status IN ('pending', 'running') LIMIT 1`
+      )
+      .get(r.id, hash);
+    if (active) continue;
+
+    enqueueIntelligenceJob(client, {
+      projectId,
+      taskId: r.id,
+      jobType: "outcome_update",
+      eventsHash: hash,
+      debounceMs: 0,
+    });
+    enqueued++;
+
+    if (r.status === "done" || r.updated_at <= idleCutoff) {
+      enqueueIntelligenceJob(client, {
+        projectId,
+        taskId: r.id,
+        jobType: "summary_generate",
+        eventsHash: hash,
+        debounceMs: 0,
+      });
+      enqueueIntelligenceJob(client, {
+        projectId,
+        taskId: r.id,
+        jobType: "decision_extract",
+        eventsHash: hash,
+        debounceMs: 0,
+      });
+      enqueued += 2;
+    }
+  }
+  return enqueued;
 }

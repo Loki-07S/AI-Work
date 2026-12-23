@@ -7,7 +7,13 @@ import { runHookProcess } from "@aiwork/collector";
 import { loadCredentials } from "@aiwork/sync";
 
 const agentArg = process.argv.find((a) => a.startsWith("--agent="));
-const agent = agentArg?.slice("--agent=".length) === "claude_code" ? "claude_code" : "cursor";
+const rawAgent = agentArg?.slice("--agent=".length);
+const agent =
+  rawAgent === "claude_code"
+    ? "claude_code"
+    : rawAgent === "antigravity"
+      ? "antigravity"
+      : "cursor";
 
 await runHookProcess(agent);
 

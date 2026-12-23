@@ -1,6 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import { collectHookEvent, maybeSpawnBackgroundJobs, resolveProjectRoot } from "@aiwork/collector";
+import {
+  collectHookEvent,
+  maybeSpawnBackgroundJobs,
+  processNextIntelligenceJob,
+  resolveProjectRoot,
+  runIntelligenceStartupMaintenance,
+  type WorkerRunOptions,
+} from "@aiwork/collector";
+import { ensureProject, openSqlite } from "@aiwork/db";
 import {
   ensureRestrictedDir,
   getIngestorLockPath,
@@ -80,6 +88,7 @@ export function drainSpoolOnce(opts: {
   spoolDir?: string;
   seenIds?: Set<string>;
   skipBackground?: boolean;
+  onProjectRoot?: (projectRoot: string) => void;
 } = {}): { processed: number; skippedDuplicates: number; errors: number } {
   const spoolDir = opts.spoolDir ?? getSpoolRootDir();
   if (!fs.existsSync(spoolDir)) return { processed: 0, skippedDuplicates: 0, errors: 0 };
@@ -106,14 +115,21 @@ export function drainSpoolOnce(opts: {
       }
       if (env.id) seen.add(env.id);
 
-      const roots =
-        env.raw && typeof env.raw === "object" && Array.isArray((env.raw as { workspace_roots?: string[] }).workspace_roots)
-          ? (env.raw as { workspace_roots: string[] }).workspace_roots
-          : null;
+      const rawObj = env.raw && typeof env.raw === "object" ? (env.raw as Record<string, unknown>) : null;
+      const roots = rawObj
+        ? Array.isArray(rawObj.workspace_roots)
+          ? (rawObj.workspace_roots as string[])
+          : Array.isArray(rawObj.workspacePaths)
+            ? (rawObj.workspacePaths as string[])
+            : null
+        : null;
       const res = collectHookEvent(env.agent, env.raw, {
         projectRoot: resolveProjectRoot(roots, env.cwd || undefined),
         preRedactions: env.lightRedactions ?? 0,
       });
+      if (res.projectRoot && opts.onProjectRoot) {
+        opts.onProjectRoot(res.projectRoot);
+      }
       if (!opts.skipBackground) {
         maybeSpawnBackgroundJobs(res);
       }
@@ -137,7 +153,15 @@ export function drainSpoolOnce(opts: {
   return { processed, skippedDuplicates, errors };
 }
 
-export async function runIngestorCmd(opts: { daemon?: boolean; idleExitMs?: number } = {}): Promise<void> {
+export async function runIngestorCmd(
+  opts: {
+    daemon?: boolean;
+    idleExitMs?: number;
+    spoolDir?: string;
+    skipBackground?: boolean;
+    workerOpts?: WorkerRunOptions;
+  } = {}
+): Promise<void> {
   const lockPath = getIngestorLockPath();
   if (!acquireIngestorLock(lockPath)) {
     return;
@@ -146,20 +170,78 @@ export async function runIngestorCmd(opts: { daemon?: boolean; idleExitMs?: numb
   const seenIds = new Set<string>();
   const idleLimit = opts.idleExitMs ?? IDLE_EXIT_MS;
   let lastWorkAt = Date.now();
+  const knownRoots = new Set<string>();
+  const maintainedRoots = new Set<string>();
+  if (fs.existsSync(path.join(process.cwd(), ".aiwork", "aiwork.db"))) {
+    knownRoots.add(process.cwd());
+  }
+
+  let workerInFlight: Promise<void> | null = null;
+  let lastWorkerCheckAt = 0;
+  let forceWorkerCheck = true;
+  const triggerAsyncIntelligenceWorker = () => {
+    if (workerInFlight || knownRoots.size === 0) return;
+    if (!forceWorkerCheck && Date.now() - lastWorkerCheckAt < 500) return;
+    forceWorkerCheck = false;
+    lastWorkerCheckAt = Date.now();
+    workerInFlight = (async () => {
+      for (const rootDir of Array.from(knownRoots)) {
+        const dbFile = path.join(rootDir, ".aiwork", "aiwork.db");
+        if (!fs.existsSync(dbFile)) continue;
+        const client = openSqlite(rootDir);
+        try {
+          const proj = ensureProject(client, rootDir);
+          if (!maintainedRoots.has(rootDir)) {
+            maintainedRoots.add(rootDir);
+            await runIntelligenceStartupMaintenance(client, proj.id);
+          }
+          const jobRes = await processNextIntelligenceJob(client, opts.workerOpts);
+          if (jobRes.ran) {
+            lastWorkAt = Date.now();
+            forceWorkerCheck = true;
+          }
+        } catch {
+          /* never crash ingestor daemon */
+        } finally {
+          client.sqlite.close();
+        }
+      }
+    })().finally(() => {
+      workerInFlight = null;
+    });
+  };
 
   try {
     do {
       updateLockHeartbeat(lockPath);
-      const res = drainSpoolOnce({ seenIds });
+      const res = drainSpoolOnce({
+        spoolDir: opts.spoolDir,
+        seenIds,
+        skipBackground: opts.skipBackground,
+        onProjectRoot: (r) => knownRoots.add(r),
+      });
       if (res.processed > 0 || res.skippedDuplicates > 0) {
         lastWorkAt = Date.now();
+        forceWorkerCheck = true;
         if (seenIds.size > 10_000) seenIds.clear();
       }
-      if (!opts.daemon) break;
-      if (Date.now() - lastWorkAt >= idleLimit) break;
+
+      if (opts.daemon && !workerInFlight && Date.now() - lastWorkAt >= idleLimit) break;
+
+      // Run intelligence asynchronously so spool draining is NEVER blocked by slow LLMs
+      triggerAsyncIntelligenceWorker();
+
+      if (!opts.daemon) {
+        if (workerInFlight) await workerInFlight;
+        break;
+      }
       await new Promise((r) => setTimeout(r, POLL_MS));
     } while (true);
   } finally {
+    const pendingWorker = workerInFlight as Promise<void> | null;
+    if (pendingWorker) {
+      await pendingWorker.catch(() => {});
+    }
     releaseIngestorLock(lockPath);
   }
 }

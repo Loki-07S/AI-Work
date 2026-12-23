@@ -2,7 +2,7 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { displayEventLabel, formatExactDateTime, formatRelativeTime } from "@/lib/format";
+import { agentLabel, displayEventLabel, formatExactDateTime, formatRelativeTime } from "@/lib/format";
 
 type SearchHit = {
   id: string;
@@ -142,6 +142,7 @@ function SearchContent() {
             <option value="">All agents</option>
             <option value="cursor">Cursor</option>
             <option value="claude_code">Claude Code</option>
+            <option value="antigravity">Antigravity</option>
           </select>
           <select
             aria-label="Filter by event type"
@@ -212,7 +213,7 @@ function SearchContent() {
                     first?.summary && <div className="m">{first.summary}</div>
                   )}
                   <div className="m" style={{ marginTop: 4 }}>
-                    {first.author_label} · {first.agent === "claude_code" ? "Claude Code" : "Cursor"} ·{" "}
+                    {first.author_label} · {agentLabel(first.agent)} ·{" "}
                     {g.projectName}
                     {first.git_branch ? ` · ${first.git_branch}` : ""} ·{" "}
                     <span title={formatExactDateTime(first.ts)}>{formatRelativeTime(first.ts)}</span>

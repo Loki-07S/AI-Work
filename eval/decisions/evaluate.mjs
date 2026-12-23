@@ -28,12 +28,16 @@ export function scoreSession(session, predicted) {
 
   let truePositives = 0;
   let faithfulCount = 0;
+  let validCitationCount = 0;
+  let verificationMatches = 0;
+  let verificationChecks = 0;
 
   for (const pred of predicted) {
     const hasValidCitations =
       Array.isArray(pred.sourceEventIds) &&
       pred.sourceEventIds.length > 0 &&
       pred.sourceEventIds.every((id) => validIds.has(id));
+    if (hasValidCitations) validCitationCount++;
     const isSupported = pred.verdict ? pred.verdict !== "unsupported" : true;
     if (hasValidCitations && isSupported) {
       faithfulCount++;
@@ -48,14 +52,25 @@ export function scoreSession(session, predicted) {
     if (idx >= 0) {
       matchedExpected.add(idx);
       truePositives++;
+      const exp = expected[idx];
+      if (exp.expected_verdict && pred.verdict) {
+        verificationChecks++;
+        if (exp.expected_verdict === pred.verdict) verificationMatches++;
+      }
     }
   }
+
+  const falsePositives = Math.max(0, predicted.length - truePositives);
 
   return {
     predictedCount: predicted.length,
     expectedCount: expected.length,
     truePositives,
+    falsePositives,
     faithfulCount,
+    validCitationCount,
+    verificationMatches,
+    verificationChecks,
   };
 }
 
@@ -63,26 +78,41 @@ export function scoreDataset(sessionResults) {
   let totalPredicted = 0;
   let totalExpected = 0;
   let totalTp = 0;
+  let totalFp = 0;
   let totalFaithful = 0;
+  let totalValidCitations = 0;
+  let totalVerifMatches = 0;
+  let totalVerifChecks = 0;
 
   for (const r of sessionResults) {
     totalPredicted += r.predictedCount;
     totalExpected += r.expectedCount;
     totalTp += r.truePositives;
+    totalFp += r.falsePositives ?? Math.max(0, r.predictedCount - r.truePositives);
     totalFaithful += r.faithfulCount;
+    totalValidCitations += r.validCitationCount ?? r.faithfulCount;
+    totalVerifMatches += r.verificationMatches ?? 0;
+    totalVerifChecks += r.verificationChecks ?? 0;
   }
 
   const precision = totalPredicted > 0 ? totalTp / totalPredicted : 1;
   const recall = totalExpected > 0 ? totalTp / totalExpected : 1;
   const faithfulness = totalPredicted > 0 ? totalFaithful / totalPredicted : 1;
+  const citationValidity = totalPredicted > 0 ? totalValidCitations / totalPredicted : 1;
+  const falsePositiveRate = totalPredicted > 0 ? totalFp / totalPredicted : 0;
+  const verificationAccuracy = totalVerifChecks > 0 ? totalVerifMatches / totalVerifChecks : 1;
 
   return {
     sessions: sessionResults.length,
     totalPredicted,
     totalExpected,
     truePositives: totalTp,
+    falsePositives: totalFp,
     precision,
     faithfulness,
     recall,
+    citationValidity,
+    falsePositiveRate,
+    verificationAccuracy,
   };
 }

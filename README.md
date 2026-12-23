@@ -25,12 +25,17 @@ Developers working with AI coding agents (**Cursor** and **Claude Code**) lose c
 Organization ──> Project ──> Task ──> Agent Run ──> Turns & Events ──> Decisions & Snapshots
 ```
 
-- **10-Second Task Understanding ("At a Glance"):** Automatically groups 200+ noisy tool calls into turns with deterministic outcome badges (*"Tests failed, then passed"*), top edited files, reverted attempts, and filter chips (`Edits`, `Commands & tests`, `Errors`, `Reads`).
-- **Verified Decisions & Rejected Approaches:** Extracts key decisions and abandoned approaches (`rejected_approach`), then runs a second verification pass against cited event IDs—dropping unsupported claims. Includes an evaluation harness (`eval/decisions`).
-- **Cross-Chat & Teammate Handoff (MCP):** Through `search_tasks`, `continue_task`, and `release_task`, a fresh Cursor or Claude Code chat can pull a clean, redacted ~6 KB brief of any past task (yours or a teammate's) without copying 200 messages of noise.
+- **10-Second Task Understanding ("Enhanced At a Glance"):** Deterministically separates **Recorded Facts** (`outcomeStatus`: `completed | partially_completed | blocked | unknown`, test runs vs. commands vs. errors, unresolved blockers, repo-relative top files, and active duration) from clearly labelled **AI-Generated Interpretations** (`task_summaries` with cited event IDs).
+- **Automatic Background Intelligence:** After `aiwork init`, the background ingestor daemon (`ingest-spool --daemon`) drains events and runs an independent, durable SQLite job queue (`outcome_update`, `summary_generate`, `decision_extract`, `decision_reverify`) with lease/heartbeat multi-daemon safety, crash recovery, incremental `(ts, id)` cursors, and exponential backoff—so normal developer workflows require no manual commands.
+- **Evidence-Backed Decisions & Supersession:** Extracts turn-grouped decisions and abandoned approaches (`rejected_approach`) with `category`, `rationale`, `rationale_type`, and provenance (`model`, `provider`, `prompt_version`). Verifies every citation against same-task events into independent `verdict` states (`supported | partial | unsupported | pending`) separate from human `review_status` (`unreviewed | accepted | rejected`), and preserves contradicted history via `superseded_by` / `superseded_at`. Includes an 8-scenario evaluation harness (`eval/decisions`).
+- **MCP Task Memory & Handoff:** Through `get_task_memory`, `get_decision`, `search_tasks`, `continue_task`, and `release_task`, a fresh Cursor or Claude Code chat can retrieve verified decisions, pending claims (kept separate), rejected approaches, unresolved blockers, and task-scoped source event references. Private tasks (`is_private = 1`) are blocked in MCP unless explicitly authorized (`allow_private_mcp`).
 - **Private-Index Working-Tree Snapshots:** Captures modified, staged, and untracked files in a private Git index (`refs/aiwork/snapshots/...`) without ever touching `HEAD`, branches, stash, or `git log`. Supports `diff`, `--dry-run`, **task-scoped restore** (leaves unrelated WIP untouched), and `--undo` via automatic `pre_restore` backups.
-- **Non-Blocking Hook Pipeline:** A single bundled Node script writes to an atomic user-level spool (`~/.aiwork/spool`) and exits (~190 ms p50 on Windows, near the Node process spawn floor), while a long-lived background daemon ingests events into local SQLite (FTS5).
-- **Privacy & Team Sync:** Local secret redaction (`@aiwork/redact`) runs before anything leaves your machine. Supports `metadata_only` sync (share titles, files touched, outcomes, and checkpoints—never prompts or diffs), private tasks, and PostgreSQL Row-Level Security (RLS).
+- **Task-Scoped Staging (`aiwork changes` / `aiwork stage`):** Attributes uncommitted working-tree lines per task and atomically stages only a single task's lines into the Git index (leaving other tasks' changes unstaged), with idempotent `--undo`, `--interactive` hunk picking, and `--check "<cmd>"`.
+  > **Note on Tests & `--check`:** `TEST` events and `tests_passed` checkpoints recorded in task history ran against the **full working tree**, not the isolated staged subset. Use `aiwork stage <task> --check "<cmd>"` to run a trusted local command against an **isolated task-tree export** in a temp directory (gitignored files like `node_modules`/`.env` and original `.git` metadata are excluded; `--check` is an isolated file export, not a security sandbox).
+- **Non-Blocking Hook Pipeline:** A single bundled Node script writes to an atomic user-level spool (`~/.aiwork/spool`) and exits (~190 ms p50 on Windows, near the Node process spawn floor), while a long-lived background daemon ingests events into local SQLite (FTS5) without ever waiting on LLM calls.
+- **Privacy, Team Sync & Postgres RLS:** Local secret redaction (`@aiwork/redact`) runs before anything leaves your machine. Separates cloud sync (`local_only`, `metadata_only`, `full`) from external LLM consent (`AIWORK_ALLOW_LOCAL_LLM` / `allow_external_llm`, strictly monotonic so more restrictive settings win), blocks private tasks without audited consent, enforces `FORCE ROW LEVEL SECURITY` (`aiwork_app` role), and exposes decision review + intelligence job retry controls in the Next.js team dashboard.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system architecture, database schema, sync rules, and security model.
 
 ---
 
@@ -39,18 +44,18 @@ Organization ──> Project ──> Task ──> Agent Run ──> Turns & Even
 ```text
 aiwork/
 ├── packages/
-│   ├── authz/          # Role-based access control (owner, admin, member, viewer)
-│   ├── collector/      # Hook normalization, redaction, titles, summaries, decision verification
-│   ├── core/           # Event schemas, signal classification, turn grouping, Cursor/Claude normalizers
-│   ├── db/             # Local SQLite (Drizzle + FTS5), task continuation, decision store
-│   ├── git/            # Private-index working-tree snapshot & safe restore engine
+│   ├── authz/          # RBAC (owner, admin, member + intelligence:retry_* / decision:review_*, edit_*)
+│   ├── collector/      # Hook normalization, redaction, background intelligence worker, decision verification
+│   ├── core/           # Event schemas, signal classification, turn grouping, Enhanced At a Glance
+│   ├── db/             # Local SQLite (Drizzle + FTS5), intelligence queue, MCP task memory, decision store
+│   ├── git/            # Private-index working-tree snapshots, line-level attribution & atomic staging
 │   ├── redact/         # High-confidence & deep secret redaction + sensitive file detection
-│   └── sync/           # Local <-> Cloud delta sync obeying metadata_only / full sync levels
+│   └── sync/           # Local <-> Cloud delta sync obeying local_only / metadata_only / full sync levels
 ├── apps/
-│   ├── cli/            # CLI, bundled fast hook, atomic spool, background ingestor
+│   ├── cli/            # CLI, bundled fast hook, atomic spool, background ingestor daemon
 │   ├── extension/      # Cursor / VS Code companion extension
-│   ├── mcp/            # Model Context Protocol server (search_tasks, continue_task, release_task)
-│   └── web/            # Next.js 14 dashboard (team timeline, profile, invites, audit, RLS APIs)
+│   ├── mcp/            # Model Context Protocol server (get_task_memory, get_decision, search_tasks, continue_task)
+│   └── web/            # Next.js 14 dashboard (At a Glance, intelligence jobs/retry, decision review, RLS APIs)
 ├── eval/
 │   └── decisions/      # Precision, faithfulness, and recall evaluation harness
 └── scripts/            # Benchmark scripts (bench-hook.mjs, bench-snapshot.mjs) & DB utilities
@@ -97,6 +102,9 @@ aiwork init --agent cursor
 | `aiwork checkpoints [--all]` | List checkpoints (`manual`, `commit`, `tests_passed`, `turn_*`) |
 | `aiwork checkpoint diff <id> [<id2>]` | Diff a snapshot against the working tree or another snapshot |
 | `aiwork restore <id> [--dry-run\|--undo]` | Preview and apply task-scoped, `--files`, `--all`, or `--to-branch` restore |
+| `aiwork changes [--task <id>] [--diff]` | Attribute uncommitted changes per task, line, and dependency (read-only) |
+| `aiwork stage <taskId> [--check "<cmd>"] [--interactive]` | Atomically stage only one task's lines (`--dry-run`, `--with-deps`, `--undo`) |
+| `aiwork commit-msg <taskId>` | Print suggested commit message with `AIWork-Task` trailer |
 | `aiwork snapshots status\|prune` | Check snapshot health/mode or prune old turn snapshots |
 | `aiwork decide` / `aiwork decisions` | Extract, verify, confirm, reject, or edit task decisions |
 | `aiwork doctor` | Check Git version, mirror remotes, and snapshot health |
@@ -151,6 +159,8 @@ Visit `http://localhost:3000/login` to sign in with GitHub or a magic link, crea
 | `GITHUB_CLIENT_ID` | Optional | GitHub OAuth App Client ID |
 | `GITHUB_CLIENT_SECRET` | Optional | GitHub OAuth App Client Secret |
 | `AIWORK_DECISION_MODEL` | Optional | Model ID for decision extraction/verification (e.g., Gemini) |
+| `AIWORK_ALLOW_LOCAL_LLM` | Optional | Set `1` to opt in to external LLM processing for `local_only` projects (blocked if `allow_external_llm='0'`) |
+| `AIWORK_LLM_ENABLED` | Optional | Set `0` to run in deterministic-only mode with external LLM calls disabled |
 | `DECISIONS_VISIBLE_TO_TEAM` | Optional | Set `1` to share extracted decisions with teammates (`0`/unset keeps them author-only) |
 
 #### Restricted Runtime Role (`aiwork_app`) & Supabase Pooler Format

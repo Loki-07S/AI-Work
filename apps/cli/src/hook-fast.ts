@@ -29,10 +29,11 @@ function observeOnlyResponse(hookEventName?: string): Record<string, unknown> {
   }
 }
 
-function parseAgentArg(): "cursor" | "claude_code" {
+function parseAgentArg(): "cursor" | "claude_code" | "antigravity" {
   const idx = process.argv.indexOf("--agent");
-  if (idx >= 0 && process.argv[idx + 1] === "claude_code") return "claude_code";
-  if (process.argv.some((a) => a === "--agent=claude_code")) return "claude_code";
+  const val = idx >= 0 ? process.argv[idx + 1] : undefined;
+  if (val === "claude_code" || process.argv.some((a) => a === "--agent=claude_code")) return "claude_code";
+  if (val === "antigravity" || process.argv.some((a) => a === "--agent=antigravity")) return "antigravity";
   return "cursor";
 }
 

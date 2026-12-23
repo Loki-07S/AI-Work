@@ -6,11 +6,15 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import {
+  buildMcpTaskMemory,
   continueTask,
+  countEventsForTask,
   ensureProject,
   findRelatedTasks,
   getCheckpoint,
+  isTaskPrivateForMcp,
   listCheckpoints,
+  listDecisionsForTask,
   listEventsForTask,
   listTasksWithMeta,
   openSqlite,
@@ -84,7 +88,28 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "get_task",
-      description: "Get a task and its recent timeline events",
+      description:
+        "Get a task and its timeline events (defaults to the most recent 100 events; pass order='asc' or offset to paginate)",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          limit: { type: "number", description: "Max events to return (default 100, max 500)" },
+          offset: { type: "number", description: "Event offset for pagination (default 0)" },
+          order: {
+            type: "string",
+            enum: ["asc", "desc"],
+            description: "Which end of the timeline to slice from (default 'desc' for latest events)",
+          },
+        },
+        required: ["taskId"],
+      },
+    },
+    {
+      name: "get_decision",
+      description:
+        "List verified and pending decisions (plus rejected approaches and supersession links) for a task",
       annotations: { readOnlyHint: true },
       inputSchema: {
         type: "object",
@@ -95,8 +120,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
-      name: "get_decision",
-      description: "List DECISION events for a task (LLM-derived summaries with source citations)",
+      name: "get_task_memory",
+      description:
+        "Retrieve structured, evidence-backed task memory: objective, state, verified decisions, pending claims, rejected approaches, unresolved blockers, source event refs, and handoff context",
       annotations: { readOnlyHint: true },
       inputSchema: {
         type: "object",
@@ -201,10 +227,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     if (name === "get_task") {
       const rawTaskId = String(args.taskId ?? "");
+      const rawLimit = Number(args.limit ?? 100);
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.floor(rawLimit)), 500) : 100;
+      const rawOffset = Number(args.offset ?? 0);
+      const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+      const order: "asc" | "desc" = args.order === "asc" ? "asc" : "desc";
       const data = withDb((client, projectId) => {
         const taskId = resolveTaskId(client, projectId, rawTaskId) ?? rawTaskId;
+        if (isTaskPrivateForMcp(client, taskId)) {
+          return { error: "Private task data is blocked in MCP without explicit authorization." };
+        }
         const task = listTasksWithMeta(client, projectId).find((t) => t.id === taskId);
-        const events = listEventsForTask(client, taskId, 100).map((e) => ({
+        const totalEvents = countEventsForTask(client, taskId);
+        const events = listEventsForTask(client, taskId, limit, { offset, order }).map((e) => ({
           id: e.id,
           type: e.type,
           ts: e.ts,
@@ -212,7 +247,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           summary: e.summary,
           payload: JSON.parse(e.payloadJson),
         }));
-        return { task, events };
+        return { task, totalEvents, offset, limit, order, events };
       });
       return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
     }
@@ -220,7 +255,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const rawTaskId = String(args.taskId ?? "");
       const decisions = withDb((client, projectId) => {
         const taskId = resolveTaskId(client, projectId, rawTaskId) ?? rawTaskId;
-        return listEventsForTask(client, taskId, 500)
+        if (isTaskPrivateForMcp(client, taskId)) {
+          return { error: "Private task decisions are blocked in MCP without explicit authorization." };
+        }
+        const structured = listDecisionsForTask(client, taskId, {
+          includeRejected: true,
+          includeSuperseded: true,
+        });
+        const decisionEvents = listEventsForTask(client, taskId, 500)
           .filter((e) => e.type === "DECISION")
           .map((e) => ({
             id: e.id,
@@ -228,8 +270,24 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             payload: JSON.parse(e.payloadJson),
             ts: e.ts,
           }));
+        return {
+          verified: structured.filter((d) => !d.supersededBy && d.status !== "rejected" && d.verdict === "supported"),
+          pendingOrPartial: structured.filter(
+            (d) => !d.supersededBy && d.status !== "rejected" && (d.verdict === "partial" || d.verdict === "pending")
+          ),
+          superseded: structured.filter((d) => Boolean(d.supersededBy)),
+          events: decisionEvents,
+        };
       });
       return { content: [{ type: "text", text: JSON.stringify(decisions, null, 2) }] };
+    }
+    if (name === "get_task_memory") {
+      const rawTaskId = String(args.taskId ?? "");
+      const memory = withDb((client, projectId) => buildMcpTaskMemory(client, projectId, rawTaskId));
+      return {
+        content: [{ type: "text", text: JSON.stringify(memory, null, 2) }],
+        isError: memory.found && "privateBlocked" in memory && memory.privateBlocked ? true : false,
+      };
     }
     if (name === "get_checkpoint") {
       const checkpointId = args.checkpointId ? String(args.checkpointId) : null;
@@ -250,13 +308,20 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (!taskId) {
         return { content: [{ type: "text", text: "task_id is required" }], isError: true };
       }
-      const res = withDb((client, projectId) =>
-        continueTask(client, projectId, taskId, {
-          reason,
-          serverName: mcpServerName(),
-        })
-      );
-      return { content: [{ type: "text", text: res.brief }] };
+      const res = withDb((client, projectId) => {
+        const resolved = resolveTaskId(client, projectId, taskId) ?? taskId;
+        if (isTaskPrivateForMcp(client, resolved)) {
+          return { brief: "Private task cannot be resumed via MCP without explicit authorization.", isError: true };
+        }
+        return {
+          ...continueTask(client, projectId, taskId, {
+            reason,
+            serverName: mcpServerName(),
+          }),
+          isError: false,
+        };
+      });
+      return { content: [{ type: "text", text: res.brief }], isError: res.isError };
     }
     if (name === "release_task") {
       const res = withDb((client) => releaseTask(client));

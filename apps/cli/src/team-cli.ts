@@ -161,11 +161,22 @@ export async function handleInitSharing(
       process.exitCode = 1;
       return { shared: false, syncLevel: "local_only", remoteProjectId: null };
     }
+    if (!createRes.ok) {
+      const errBody = await createRes.text().catch(() => "");
+      console.error(`Failed to create cloud project (${createRes.status}): ${errBody || createRes.statusText}`);
+      return { shared: false, syncLevel: "local_only", remoteProjectId: null };
+    }
     const created = (await createRes.json()) as {
+      created?: boolean;
       project?: { id: string; name: string; sync_level: SyncLevel };
     };
     const remoteId = created.project?.id ?? project.id;
     const finalLevel = created.project?.sync_level ?? targetLevel;
+    if (created.project?.id) {
+      console.log(
+        `${created.created ? "Created" : "Linked"} cloud project "${created.project.name}" (${created.project.id}).`
+      );
+    }
 
     client.sqlite
       .prepare(`UPDATE projects SET sync_level = ?, remote_project_id = ? WHERE id = ?`)

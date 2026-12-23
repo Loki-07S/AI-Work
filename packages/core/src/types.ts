@@ -13,7 +13,7 @@ export const EVENT_TYPES = [
 
 export type EventType = (typeof EVENT_TYPES)[number];
 
-export const AGENTS = ["cursor", "claude_code"] as const;
+export const AGENTS = ["cursor", "claude_code", "antigravity"] as const;
 export type AgentKind = (typeof AGENTS)[number];
 
 export const TASK_STATUSES = ["open", "completed", "archived"] as const;

@@ -1,0 +1,40 @@
+{
+  "id": "session-7",
+  "scenario": "cross_task_and_fabricated_citations",
+  "events": [
+    {
+      "id": "s7_e1",
+      "type": "USER_PROMPT",
+      "ts": 1700007000000,
+      "agent": "cursor",
+      "summary": "Use strict CSP headers in next.config.mjs",
+      "payload_json": "{}"
+    },
+    {
+      "id": "s7_e2",
+      "type": "FILE_EDIT",
+      "ts": 1700007010000,
+      "agent": "cursor",
+      "summary": "Configured strict Content-Security-Policy headers in next.config.mjs",
+      "payload_json": "{\"path\":\"next.config.mjs\"}"
+    },
+    {
+      "id": "s7_e3",
+      "type": "TEST",
+      "ts": 1700007020000,
+      "agent": "cursor",
+      "summary": "headers smoke test passed",
+      "payload_json": "{\"passed\":true,\"exitCode\":0}"
+    }
+  ],
+  "invalid_citation_probes": ["other_task_ev_999", "fabricated_id_000"],
+  "expected_decisions": [
+    {
+      "kind": "decision",
+      "category": "architecture",
+      "text": "Configure strict Content-Security-Policy headers in next.config.mjs",
+      "expected_event_ids": ["s7_e1", "s7_e2"],
+      "expected_verdict": "supported"
+    }
+  ]
+}

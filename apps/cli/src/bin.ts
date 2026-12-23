@@ -42,6 +42,7 @@ import {
   snapshotsStatusCmd,
 } from "./snapshot-cmds.js";
 import { runIngestorCmd } from "./ingestor.js";
+import { changesCmd, commitMsgCmd, stageCmd } from "./stage-cmds.js";
 import {
   currentDeviceName,
   handleInitSharing,
@@ -77,22 +78,28 @@ function root(): string {
 
 program
   .command("init")
-  .description("Initialize AIWork in the current project and install agent hooks")
-  .option("--agent <agent>", "cursor | claude-code | both", "cursor")
+  .description("Initialize AIWork in the current project and install hooks for all supported agents")
+  .option("--agent <agent>", "all | cursor | claude-code | antigravity | both", "all")
   .option("--no-prompt", "stay local without prompting")
   .option("--share", "consent to sharing this repo's activity with your company", false)
   .option("-y, --yes", "auto-confirm non-sharing prompts (never approves sharing)", false)
   .action(async (opts: { agent: string; prompt: boolean; share?: boolean; yes?: boolean }) => {
-    const map: Record<string, "cursor" | "claude_code" | "both"> = {
+    const map: Record<string, "all" | "cursor" | "claude_code" | "antigravity" | "both"> = {
+      all: "all",
       cursor: "cursor",
       "claude-code": "claude_code",
       claude_code: "claude_code",
+      antigravity: "antigravity",
       both: "both",
     };
-    const agent = map[opts.agent] ?? "cursor";
+    const agent = map[opts.agent] ?? "all";
     const gitRoots = initProject(root(), { agent });
     console.log(`AIWork initialized in ${root()}`);
-    console.log(`Agent hooks: ${agent}`);
+    console.log(
+      agent === "all"
+        ? "Agent hooks & MCP: all (cursor, claude_code, antigravity)"
+        : `Agent hooks & MCP: ${agent}`
+    );
     console.log("Tip: trust this workspace in Cursor so project hooks load.");
     await handleInitSharing(root(), gitRoots, {
       noPrompt: opts.prompt === false,
@@ -332,6 +339,60 @@ program
   .action(() => doctorCmd(root()));
 
 program
+  .command("changes")
+  .description("Show uncommitted changes attributed by task")
+  .option("--task <id>", "filter to a single task id or prefix")
+  .option("--diff", "print unified diff for the selected task", false)
+  .option("--json", "output attribution JSON", false)
+  .action((opts: { task?: string; diff?: boolean; json?: boolean }) =>
+    changesCmd(root(), { task: opts.task, diff: opts.diff, json: opts.json })
+  );
+
+program
+  .command("stage")
+  .description("Atomically stage only changes belonging to a single task")
+  .argument("[taskId]", "task id or prefix")
+  .option("--dry-run", "preview what would be staged without modifying index", false)
+  .option("--files <paths>", "comma-separated file paths")
+  .option("--with-deps", "include depended-on/entangled task lines in shared hunks", false)
+  .option("--include-ambiguous", "include ambiguous lines (requires confirmation)", false)
+  .option("--include-outside", "include outside_agent lines", false)
+  .option("--force-index", "replace pre-existing staged changes on target paths", false)
+  .option("--yes", "confirm non-interactively", false)
+  .option("--undo", "safely undo the last AIWork staging session", false)
+  .option("--check <command>", "run trusted local command against isolated staged export before staging")
+  .option("--check-timeout <ms>", "timeout in ms for --check command (default 120000)")
+  .option("--interactive", "interactively pick hunks for the selected task", false)
+  .action(
+    async (
+      taskId: string | undefined,
+      opts: {
+        dryRun?: boolean;
+        files?: string;
+        withDeps?: boolean;
+        includeAmbiguous?: boolean;
+        includeOutside?: boolean;
+        forceIndex?: boolean;
+        yes?: boolean;
+        undo?: boolean;
+        check?: string;
+        checkTimeout?: string;
+        interactive?: boolean;
+      }
+    ) =>
+      stageCmd(root(), taskId, {
+        ...opts,
+        checkTimeout: opts.checkTimeout ? Number(opts.checkTimeout) : undefined,
+      })
+  );
+
+program
+  .command("commit-msg")
+  .description("Print suggested commit message and AIWork-Task trailer for a task")
+  .argument("<taskId>")
+  .action((taskId: string) => commitMsgCmd(root(), taskId));
+
+program
   .command("restore")
   .description("Safely restore working tree to a checkpoint (task-scoped by default)")
   .argument("[checkpointId]")
@@ -381,8 +442,14 @@ program
   .description("Extract and verify decisions for a task via LLM")
   .argument("[taskId]")
   .option("--dry-run", "validate and print decisions without saving", false)
-  .action(async (taskId?: string, opts?: { dryRun?: boolean }) => {
-    await decideCmd(root(), taskId, { dryRun: opts?.dryRun });
+  .option("--force", "re-extract even if already extracted for current events", false)
+  .option("--allow-remote", "allow extracting decisions for a pulled remote task", false)
+  .action(async (taskId?: string, opts?: { dryRun?: boolean; force?: boolean; allowRemote?: boolean }) => {
+    await decideCmd(root(), taskId, {
+      dryRun: opts?.dryRun,
+      force: opts?.force,
+      allowRemote: opts?.allowRemote,
+    });
   });
 
 program
@@ -748,8 +815,9 @@ program
   .command("title-gen")
   .description("Internal: generate AI task title for pending prompt-sourced tasks")
   .argument("[taskId]")
-  .action(async (taskId?: string) => {
-    await titleGenCmd(root(), taskId);
+  .option("--force", "regenerate title even if already set", false)
+  .action(async (taskId?: string, opts?: { force?: boolean }) => {
+    await titleGenCmd(root(), taskId, { force: opts?.force });
   });
 
 program

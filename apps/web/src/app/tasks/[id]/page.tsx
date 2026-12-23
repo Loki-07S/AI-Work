@@ -11,6 +11,8 @@ import {
   type TaskGlance,
 } from "@aiwork/core";
 import {
+  agentChipClass,
+  agentLabel,
   formatExactDateTime,
   formatTimeRange,
   initialsFor,
@@ -84,6 +86,31 @@ export default function TaskDetailPage() {
   const [expandedTurns, setExpandedTurns] = useState<Record<number, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [aiSummary, setAiSummary] = useState<{ text: string; citedEventIds: string[] } | null>(null);
+  const [intelligenceStatus, setIntelligenceStatus] = useState<{
+    status: string;
+    last_updated_at?: number | null;
+    last_error?: string | null;
+    last_model?: string | null;
+    last_prompt_version?: string | null;
+    pending_jobs_count?: number;
+  } | null>(null);
+  const [intelligenceJobs, setIntelligenceJobs] = useState<
+    Array<{
+      id: string;
+      job_type: string;
+      status: string;
+      attempts: number;
+      max_attempts: number;
+      model?: string | null;
+      provider?: string | null;
+      prompt_version?: string | null;
+      last_error?: string | null;
+      updated_at: number;
+    }>
+  >([]);
+  const [retryingIntel, setRetryingIntel] = useState(false);
+  const [retryMsg, setRetryMsg] = useState<string | null>(null);
+  const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
   const [tableDecisions, setTableDecisions] = useState<
     Array<{
       id: string;
@@ -95,11 +122,22 @@ export default function TaskDetailPage() {
       verdict: string;
       sourceEventIds: string[];
       evidence: string | null;
+      category?: string | null;
+      rationale?: string | null;
+      rationaleType?: string | null;
+      reviewStatus?: string;
+      promptVersion?: string | null;
+      supersededBy?: string | null;
+      supersededAt?: number | null;
     }>
   >([]);
   const [showLowConfidence, setShowLowConfidence] = useState(false);
   const [editingDecisionId, setEditingDecisionId] = useState<string | null>(null);
   const [decisionDraft, setDecisionDraft] = useState("");
+  const [reviewingDecisionId, setReviewingDecisionId] = useState<string | null>(null);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [detachingRunId, setDetachingRunId] = useState<string | null>(null);
+  const [showFullObjective, setShowFullObjective] = useState(false);
 
   const loadTask = useCallback(async () => {
     setLoading(true);
@@ -138,6 +176,17 @@ export default function TaskDetailPage() {
       setCheckpoints(data.checkpoints ?? []);
       setContributors(data.contributors ?? []);
       setTableDecisions(data.decisions ?? []);
+      setIntelligenceStatus(data.intelligenceStatus ?? null);
+      setIntelligenceJobs(data.intelligenceJobs ?? []);
+      if (data.persistedSummary?.summary_text && !aiSummary) {
+        let cited: string[] = [];
+        try {
+          cited = JSON.parse(data.persistedSummary.cited_event_ids_json ?? "[]");
+        } catch {
+          /* ignore */
+        }
+        setAiSummary({ text: String(data.persistedSummary.summary_text), citedEventIds: cited });
+      }
       setHasMoreEvents(Boolean(data.hasMore));
       setNextCursor(data.nextCursor ?? null);
 
@@ -220,10 +269,18 @@ export default function TaskDetailPage() {
   const syncLevel = String(task?.project_sync_level ?? "metadata_only");
   const isFull = syncLevel === "full";
   const authorId = (task?.created_by_user_id as string | null) ?? null;
+  const isTaskDoer =
+    Boolean(myUserId) &&
+    (authorId === myUserId ||
+      runs.some((r) => (r as { user_id?: string | null }).user_id === myUserId));
 
   const canModify =
     can(myRole, "task:rename_any") ||
-    can(myRole, "task:rename_own", { actorUserId: myUserId, resourceOwnerUserId: authorId });
+    (Boolean(myUserId) &&
+      can(myRole, "task:rename_own", {
+        actorUserId: myUserId,
+        resourceOwnerUserId: isTaskDoer ? myUserId : (authorId ?? "__unowned__"),
+      }));
 
   const glance = useMemo(
     () => serverGlance ?? buildTaskGlance(events, { runs, checkpoints, syncLevel }),
@@ -284,6 +341,13 @@ export default function TaskDetailPage() {
             verdict: "pending",
             sourceEventIds: Array.isArray(p.source_event_ids) ? p.source_event_ids : [],
             evidence: null,
+            category: null as string | null,
+            rationale: null as string | null,
+            rationaleType: null as string | null,
+            reviewStatus: "unreviewed",
+            promptVersion: null as string | null,
+            supersededBy: null as string | null,
+            supersededAt: null as number | null,
             isLegacyEvent: true,
           };
         } catch {
@@ -297,6 +361,13 @@ export default function TaskDetailPage() {
             verdict: "pending",
             sourceEventIds: [],
             evidence: null,
+            category: null as string | null,
+            rationale: null as string | null,
+            rationaleType: null as string | null,
+            reviewStatus: "unreviewed",
+            promptVersion: null as string | null,
+            supersededBy: null as string | null,
+            supersededAt: null as number | null,
             isLegacyEvent: true,
           };
         }
@@ -326,26 +397,70 @@ export default function TaskDetailPage() {
     action: "confirm" | "reject" | "edit",
     text?: string
   ) {
-    const res = await fetch(`/api/decisions/${encodeURIComponent(decisionId)}`, {
-      method: "PATCH",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action, text }),
-    });
-    if (!res.ok) return;
-    setTableDecisions((prev) => {
-      if (action === "reject") return prev.filter((d) => d.id !== decisionId);
-      return prev.map((d) =>
-        d.id === decisionId
-          ? {
-              ...d,
-              status: action === "confirm" ? "confirmed" : "edited",
-              text: action === "edit" && text ? text : d.text,
-            }
-          : d
+    if (reviewingDecisionId) return;
+    setDecisionError(null);
+    setReviewingDecisionId(decisionId);
+    try {
+      const res = await fetch(`/api/decisions/${encodeURIComponent(decisionId)}`, {
+        method: "PATCH",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action, text }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        setDecisionError(errData.error ?? `Failed to update decision (${res.status})`);
+        return;
+      }
+      setTableDecisions((prev) =>
+        action === "reject"
+          ? prev.filter((d) => d.id !== decisionId)
+          : prev.map((d) =>
+              d.id === decisionId
+                ? {
+                    ...d,
+                    status: action === "confirm" ? "confirmed" : "edited",
+                    reviewStatus: "accepted",
+                    text: action === "edit" && text ? text : d.text,
+                  }
+                : d
+            )
       );
-    });
-    setEditingDecisionId(null);
+      setEditingDecisionId(null);
+    } catch {
+      setDecisionError("Network error while updating decision");
+    } finally {
+      setReviewingDecisionId(null);
+    }
+  }
+
+  async function handleRetryIntelligence() {
+    setRetryingIntel(true);
+    setRetryMsg(null);
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/intelligence`, {
+        method: "POST",
+        credentials: "include",
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRetryMsg(d.error ?? "Failed to queue retry");
+        return;
+      }
+      setRetryMsg(d.requeuedCount > 0 ? `Re-queued ${d.requeuedCount} job(s)` : "Queued new intelligence job");
+      const refresh = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/intelligence`, {
+        credentials: "include",
+      });
+      if (refresh.ok) {
+        const refData = await refresh.json();
+        setIntelligenceStatus(refData.status ?? null);
+        setIntelligenceJobs(refData.jobs ?? []);
+      }
+    } catch {
+      setRetryMsg("Failed to queue retry");
+    } finally {
+      setRetryingIntel(false);
+    }
   }
 
   async function toggleShowAll() {
@@ -512,7 +627,7 @@ export default function TaskDetailPage() {
           </span>
         )}
         <span className="m">
-          {ev.agent === "claude_code" ? "Claude Code" : "Cursor"} ·{" "}
+          {agentLabel(ev.agent)} ·{" "}
           {formatExactDateTime(ev.ts)}
         </span>
         {ev.outsidePaths && ev.outsidePaths.length > 0 && (
@@ -524,19 +639,31 @@ export default function TaskDetailPage() {
         {attachedRunId && (
           <button
             type="button"
+            disabled={detachingRunId !== null}
             onClick={async () => {
-              const r = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/detach`, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                credentials: "include",
-                body: JSON.stringify({ runId: attachedRunId }),
-              });
-              if (r.ok) void loadTask();
+              if (detachingRunId !== null) return;
+              setDetachingRunId(attachedRunId);
+              try {
+                const r = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/detach`, {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  credentials: "include",
+                  body: JSON.stringify({ runId: attachedRunId }),
+                });
+                if (r.ok) {
+                  await loadTask();
+                } else {
+                  const errData = await r.json().catch(() => ({}));
+                  setError(errData.error ?? "Failed to detach run");
+                }
+              } finally {
+                setDetachingRunId(null);
+              }
             }}
             className="btn"
             style={{ marginLeft: 8, padding: "2px 8px", fontSize: 11 }}
           >
-            Detach run
+            {detachingRunId === attachedRunId ? "Detaching…" : "Detach run"}
           </button>
         )}
 
@@ -657,27 +784,50 @@ export default function TaskDetailPage() {
       {/* At a Glance Header */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 10 }}>
-          <h2 style={{ margin: 0 }}>At a glance</h2>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <h2 style={{ margin: 0 }}>At a glance</h2>
+            <span className="chip">Recorded Facts</span>
+          </div>
           <span
             className={
-              glance.outcome.includes("failed") && !glance.outcome.includes("passed")
+              glance.outcomeStatus === "blocked" || (glance.outcome.includes("failed") && !glance.outcome.includes("passed"))
                 ? "chip err"
-                : glance.outcome.includes("passed")
+                : glance.outcomeStatus === "completed" || glance.outcome.includes("passed")
                   ? "chip done"
                   : "chip open"
             }
           >
-            {glance.outcome}
+            {glance.outcomeStatus ? `${glance.outcomeStatus.replace("_", " ")} · ${glance.outcome}` : glance.outcome}
           </span>
         </div>
+
+        {glance.objective?.text && (
+          <div style={{ marginBottom: 10 }}>
+            <div className="m">Objective (from prompt)</div>
+            <div style={{ whiteSpace: showFullObjective ? "pre-wrap" : undefined }}>
+              {showFullObjective && glance.objective.fullText
+                ? glance.objective.fullText
+                : glance.objective.fullText
+                  ? `${glance.objective.text}…`
+                  : glance.objective.text}
+            </div>
+            {glance.objective.fullText && (
+              <button
+                type="button"
+                className="btn"
+                style={{ marginTop: 4, padding: "2px 8px", fontSize: 11 }}
+                onClick={() => setShowFullObjective((v) => !v)}
+              >
+                {showFullObjective ? "Show less" : "Show full prompt"}
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="grid g3" style={{ marginBottom: 12 }}>
           <div>
             <div className="m">Counts</div>
-            <b>
-              {glance.counts.edits} edits across {glance.counts.files} files ·{" "}
-              {glance.counts.testRuns} tests ({glance.counts.failures} failed)
-            </b>
+            <b>{glance.countsSummary}</b>
           </div>
           <div>
             <div className="m">Duration &amp; Agents</div>
@@ -724,11 +874,24 @@ export default function TaskDetailPage() {
           </div>
         )}
 
+        {glance.recordedFacts?.problems?.length > 0 && (
+          <div style={{ marginBottom: 10 }}>
+            <div className="m" style={{ marginBottom: 4 }}>Unresolved blockers &amp; errors</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {glance.recordedFacts.problems.map((p, idx) => (
+                <span key={`${p.eventId}-${idx}`} className="chip err">
+                  {p.label}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
         {isFull && aiSummary && (
           <div style={{ borderTop: "1px solid var(--ln)", paddingTop: 10, marginTop: 10 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-              <span className="chip edt">AI generated</span>
-              <span className="m">{aiSummary.citedEventIds.length} cited event(s)</span>
+              <span className="chip edt">AI-Generated Interpretation</span>
+              <span className="m">Verify against {aiSummary.citedEventIds.length} cited event(s)</span>
             </div>
             <div>{aiSummary.text}</div>
           </div>
@@ -767,14 +930,44 @@ export default function TaskDetailPage() {
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {runs.map((r) => (
-                <div key={r.id} className="m">
+                <div key={r.id} className="m" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                   <b style={{ color: "var(--ink)" }}>{r.author_label}</b> ·{" "}
-                  <span className={r.agent === "claude_code" ? "chip cld" : "chip cur"}>
-                    {r.agent === "claude_code" ? "Claude Code" : "Cursor"}
+                  <span className={agentChipClass(r.agent)}>
+                    {agentLabel(r.agent)}
                   </span>
                   {r.git_branch ? ` · ${r.git_branch}` : ""} ·{" "}
                   {formatTimeRange(r.started_at, r.ended_at)}
                   {r.device_name ? ` · ${r.device_name}` : ""}
+                  {runs.length > 1 && canModify && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={detachingRunId !== null}
+                      style={{ marginLeft: 4, padding: "1px 8px", fontSize: 11 }}
+                      onClick={async () => {
+                        if (detachingRunId !== null) return;
+                        setDetachingRunId(r.id);
+                        try {
+                          const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/detach`, {
+                            method: "POST",
+                            headers: { "content-type": "application/json" },
+                            credentials: "include",
+                            body: JSON.stringify({ runId: r.id }),
+                          });
+                          if (res.ok) {
+                            await loadTask();
+                          } else {
+                            const errData = await res.json().catch(() => ({}));
+                            setError(errData.error ?? "Failed to detach run");
+                          }
+                        } finally {
+                          setDetachingRunId(null);
+                        }
+                      }}
+                    >
+                      {detachingRunId === r.id ? "Detaching…" : "Detach run"}
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -840,10 +1033,69 @@ export default function TaskDetailPage() {
         </div>
 
         <div className="card">
-          <h2>
-            Decisions ({decisions.length}){" "}
-            {decisions.length > 0 && <span className="chip edt">AI generated</span>}
-          </h2>
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+            <h2 style={{ margin: 0 }}>
+              Decisions ({decisions.length}){" "}
+              {decisions.length > 0 && <span className="chip edt">AI-Generated Interpretation</span>}
+            </h2>
+            {canModify && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "3px 10px", fontSize: 12 }}
+                disabled={retryingIntel}
+                onClick={() => void handleRetryIntelligence()}
+              >
+                {retryingIntel ? "Queueing…" : "Retry intelligence"}
+              </button>
+            )}
+          </div>
+
+          <div className="m" style={{ marginBottom: 10, fontSize: 12, display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            <span>
+              Worker status:{" "}
+              <span className={intelligenceStatus?.status === "failed" ? "chip err" : intelligenceStatus?.status === "succeeded" ? "chip ok" : "chip"}>
+                {intelligenceStatus?.status ?? "idle"}
+              </span>
+            </span>
+            {intelligenceStatus?.last_updated_at && (
+              <span>Last updated: {formatExactDateTime(intelligenceStatus.last_updated_at)}</span>
+            )}
+            {intelligenceStatus?.last_error && (
+              <span style={{ color: "var(--err, #f87171)" }}>Error: {intelligenceStatus.last_error}</span>
+            )}
+            {retryMsg && <span>{retryMsg}</span>}
+          </div>
+
+          {intelligenceJobs.length > 0 && (
+            <details style={{ marginBottom: 12 }}>
+              <summary className="m" style={{ cursor: "pointer", fontSize: 12 }}>
+                Background jobs ({intelligenceJobs.length}) —{" "}
+                {intelligenceJobs.filter((j) => j.status === "failed").length} failed,{" "}
+                {intelligenceJobs.filter((j) => j.status === "pending" || j.status === "running").length} active
+              </summary>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 6 }}>
+                {intelligenceJobs.map((j) => (
+                  <div key={j.id} className="m" style={{ fontSize: 11, display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <span className="mono">{j.job_type}</span>
+                    <span className={j.status === "failed" ? "chip err" : j.status === "succeeded" ? "chip ok" : "chip"}>
+                      {j.status}
+                    </span>
+                    <span>attempts {j.attempts}/{j.max_attempts}</span>
+                    {j.model && <span className="mono">{j.model}</span>}
+                    {j.last_error && <span style={{ color: "var(--err, #f87171)" }}>{j.last_error}</span>}
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+
+          {decisionError && (
+            <div className="m" style={{ color: "var(--err, #f87171)", marginBottom: 8, fontSize: 12 }}>
+              {decisionError}
+            </div>
+          )}
+
           {decisions.length === 0 ? (
             <div className="m">No decisions extracted.</div>
           ) : (
@@ -851,26 +1103,42 @@ export default function TaskDetailPage() {
               {[
                 ...primaryDecisions,
                 ...(showLowConfidence ? lowConfidenceDecisions : []),
-              ].map((d) => (
+              ].map((d) => {
+                let evObj: { note?: string; verificationNotes?: string; model?: string; provider?: string; promptVersion?: string } | null = null;
+                if (d.evidence) {
+                  try {
+                    evObj = JSON.parse(d.evidence);
+                  } catch {
+                    evObj = { note: d.evidence };
+                  }
+                }
+                const hasWeakEvidence = d.verdict === "partial" || d.verdict === "unsupported";
+                return (
                 <div
                   key={d.id}
                   style={{
                     borderBottom: "1px solid var(--ln)",
                     paddingBottom: 10,
+                    opacity: d.supersededBy || d.reviewStatus === "rejected" ? 0.72 : 1,
                   }}
                 >
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", marginBottom: 4 }}>
-                    <span className={d.status === "confirmed" ? "chip ok" : d.status === "edited" ? "chip edt" : "chip"}>
-                      {d.status}
+                    <span className={d.verdict === "supported" ? "chip ok" : d.verdict === "unsupported" ? "chip err" : "chip edt"}>
+                      verdict: {d.verdict}
                     </span>
+                    <span className={d.reviewStatus === "accepted" ? "chip ok" : d.reviewStatus === "rejected" ? "chip err" : "chip"}>
+                      review: {d.reviewStatus ?? "unreviewed"}
+                    </span>
+                    {d.category && <span className="chip">{d.category}</span>}
                     {d.kind === "rejected_approach" && (
                       <span className="chip err">rejected approach</span>
                     )}
-                    {d.verified && (
-                      <span className="m" style={{ fontSize: 11 }}>
-                        {d.verdict} · {Math.round(d.confidence * 100)}%
-                      </span>
+                    {d.supersededBy && (
+                      <span className="chip err">superseded by {d.supersededBy.slice(0, 8)}</span>
                     )}
+                    <span className="m" style={{ fontSize: 11 }}>
+                      {Math.round(d.confidence * 100)}%
+                    </span>
                   </div>
                   {editingDecisionId === d.id ? (
                     <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
@@ -883,9 +1151,10 @@ export default function TaskDetailPage() {
                       <button
                         type="button"
                         className="btn pri"
+                        disabled={reviewingDecisionId !== null}
                         onClick={() => void handleDecisionReview(d.id, "edit", decisionDraft)}
                       >
-                        Save
+                        {reviewingDecisionId === d.id ? "Saving…" : "Save"}
                       </button>
                       <button
                         type="button"
@@ -898,23 +1167,45 @@ export default function TaskDetailPage() {
                   ) : (
                     <b>{d.text}</b>
                   )}
+                  {d.rationale && (
+                    <div className="m" style={{ marginTop: 4, fontSize: 12 }}>
+                      Rationale ({d.rationaleType ?? "inferred"}): {d.rationale}
+                    </div>
+                  )}
+                  {hasWeakEvidence && (
+                    <div className="m" style={{ marginTop: 4, fontSize: 11, color: "#fbbf24" }}>
+                      Warning: This claim has {d.verdict} evidence; verify cited events before relying on it.
+                    </div>
+                  )}
                   <div className="m" style={{ marginTop: 4, display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                     <span>{d.sourceEventIds.length} cited event(s)</span>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "2px 8px", fontSize: 11 }}
+                      onClick={() =>
+                        setExpandedEvidence((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
+                      }
+                    >
+                      {expandedEvidence[d.id] ? "Hide evidence" : "Inspect evidence"}
+                    </button>
                     {!("isLegacyEvent" in d && d.isLegacyEvent) && canModify && editingDecisionId !== d.id && (
                       <>
-                        {d.status !== "confirmed" && (
+                        {d.reviewStatus !== "accepted" && (
                           <button
                             type="button"
                             className="btn"
+                            disabled={reviewingDecisionId !== null}
                             style={{ padding: "2px 8px", fontSize: 11 }}
                             onClick={() => void handleDecisionReview(d.id, "confirm")}
                           >
-                            Confirm
+                            Accept
                           </button>
                         )}
                         <button
                           type="button"
                           className="btn"
+                          disabled={reviewingDecisionId !== null}
                           style={{ padding: "2px 8px", fontSize: 11 }}
                           onClick={() => {
                             setEditingDecisionId(d.id);
@@ -923,19 +1214,32 @@ export default function TaskDetailPage() {
                         >
                           Edit
                         </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ padding: "2px 8px", fontSize: 11 }}
-                          onClick={() => void handleDecisionReview(d.id, "reject")}
-                        >
-                          Reject
-                        </button>
+                        {d.reviewStatus !== "rejected" && (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={reviewingDecisionId !== null}
+                            style={{ padding: "2px 8px", fontSize: 11 }}
+                            onClick={() => void handleDecisionReview(d.id, "reject")}
+                          >
+                            Reject
+                          </button>
+                        )}
                       </>
                     )}
                   </div>
+                  {expandedEvidence[d.id] && (
+                    <div className="m" style={{ marginTop: 6, padding: 8, border: "1px solid var(--ln)", borderRadius: 6, fontSize: 11 }}>
+                      <div>Citations: {d.sourceEventIds.length > 0 ? d.sourceEventIds.join(", ") : "none"}</div>
+                      {evObj?.verificationNotes && <div>Verification: {evObj.verificationNotes}</div>}
+                      {evObj?.note && <div>Evidence note: {evObj.note}</div>}
+                      {(evObj?.model || d.promptVersion) && (
+                        <div>Provenance: {[evObj?.provider, evObj?.model, d.promptVersion].filter(Boolean).join(" · ")}</div>
+                      )}
+                    </div>
+                  )}
                 </div>
-              ))}
+              );})}
               {lowConfidenceDecisions.length > 0 && (
                 <button
                   type="button"

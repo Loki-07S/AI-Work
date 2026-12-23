@@ -5,6 +5,7 @@ import {
   emitCheckpointEvent,
   getActiveTaskId,
   getCheckpoint,
+  getCommittedStagingSessionByTree,
   getLatestPreRestoreCheckpoint,
   getTaskTouchedPaths,
   listAllCheckpointsForProject,
@@ -12,6 +13,7 @@ import {
   listTasks,
   openSqlite,
   resolveTaskId,
+  updateStagingSessionState,
   type SqliteDb,
 } from "@aiwork/db";
 import {
@@ -29,6 +31,7 @@ import {
   readSnapshotStatus,
   resolveGitRootsForPaths,
   resolveRepoTopLevel,
+  runGit,
   snapshotWorkingTree,
   type RestoreMode,
   type RestorePreview,
@@ -599,6 +602,39 @@ export function snapshotTriggerCmd(
               skipped: res.skipped.length,
             },
           });
+        }
+      }
+
+      // Phase 2 commit link: link commit to staged task only if HEAD^{tree} equals staged indexTreeHash
+      if (opts.trigger === "commit") {
+        const headShaRes = runGit(repoRoot, ["--no-optional-locks", "rev-parse", "--verify", "HEAD"], {
+          allowNonZero: true,
+        });
+        const headTreeRes = runGit(repoRoot, ["--no-optional-locks", "rev-parse", "--verify", "HEAD^{tree}"], {
+          allowNonZero: true,
+        });
+        if (headShaRes.status === 0 && headTreeRes.status === 0) {
+          const headSha = headShaRes.stdout.trim();
+          const headTree = headTreeRes.stdout.trim();
+          const matchedSession = getCommittedStagingSessionByTree(client, projectId, headTree);
+          if (matchedSession) {
+            updateStagingSessionState(client, matchedSession.id, "committed", headSha);
+            const files = JSON.parse(matchedSession.filesJson) as string[];
+            emitCheckpointEvent(client, {
+              projectId,
+              taskId: matchedSession.taskId,
+              agentRunId: opts.runId ?? null,
+              type: "CHECKPOINT",
+              summary: `Committed ${headSha.slice(0, 7)} from TASK: ${files.length} files, ${matchedSession.hunkCount} hunks`,
+              payload: {
+                kind: "commit_link",
+                git_commit: headSha,
+                fileCount: files.length,
+                hunkCount: matchedSession.hunkCount,
+                sessionId: matchedSession.id,
+              },
+            });
+          }
         }
       }
 

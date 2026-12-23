@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { can, type Role } from "@aiwork/authz";
 import {
+  agentChipClass,
+  agentLabel,
   displayEventLabel,
   formatExactDateTime,
   formatRelativeTime,
@@ -30,6 +32,7 @@ type TaskItem = {
   author_avatar_url: string | null;
   is_former_member: boolean;
   primary_agent: string | null;
+  agents?: string[];
   git_branch: string | null;
   contributor_count: number;
   updated_at: number;
@@ -404,6 +407,7 @@ export default function ProjectPage() {
               <option value="">All agents</option>
               <option value="cursor">Cursor</option>
               <option value="claude_code">Claude Code</option>
+              <option value="antigravity">Antigravity</option>
             </select>
             <select
               aria-label="Filter by status"
@@ -519,11 +523,19 @@ export default function ProjectPage() {
                         {t.contributor_count === 1 ? "" : "s"}
                       </div>
                     </div>
-                    {t.primary_agent && (
-                      <span className={t.primary_agent === "claude_code" ? "chip cld" : "chip cur"}>
-                        {t.primary_agent === "claude_code" ? "Claude Code" : "Cursor"}
-                      </span>
-                    )}
+                    {(() => {
+                      const list =
+                        Array.isArray(t.agents) && t.agents.length > 0
+                          ? t.agents
+                          : t.primary_agent
+                            ? [t.primary_agent]
+                            : [];
+                      return list.map((ag) => (
+                        <span key={ag} className={agentChipClass(ag)}>
+                          {agentLabel(ag)}
+                        </span>
+                      ));
+                    })()}
                     <span className={t.status === "done" ? "chip done" : "chip open"}>{t.status}</span>
                     <span className="m" style={{ whiteSpace: "nowrap" }} title={formatExactDateTime(t.updated_at)}>
                       {formatRelativeTime(t.updated_at)}
